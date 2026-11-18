@@ -1,0 +1,9 @@
+
+# Cookie phiên đăng nhập trang thoát nước Hà Nội
+cookie.txt
+trace_out/state.json
+hanoi_drainage/
+
+# Python bytecode
+__pycache__/
+*.pyc
