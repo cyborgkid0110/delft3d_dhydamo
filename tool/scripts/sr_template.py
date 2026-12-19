@@ -629,16 +629,23 @@ def _vertex_mean(poly, valid):
 
 
 def _faces_differ(poly_a, valid_a, poly_b, valid_b, tol, chunk=50_000):
-    """Count faces whose vertex sets differ by more than tol; vertex order and start vertex are irrelevant."""
+    """Count faces whose vertex cycles differ by more than tol; start vertex and winding direction are irrelevant."""
+    if not (np.all(valid_a[:, 1:] <= valid_a[:, :-1]) and np.all(valid_b[:, 1:] <= valid_b[:, :-1])):
+        raise sc.StageError("face_nodes hold fill values before real nodes")
     bad = 0
     for lo in range(0, len(poly_a), chunk):
         a, va = poly_a[lo : lo + chunk], valid_a[lo : lo + chunk]
         b, vb = poly_b[lo : lo + chunk], valid_b[lo : lo + chunk]
-        dist = np.linalg.norm(a[:, :, None, :] - b[:, None, :, :], axis=-1)
-        dist = np.where(va[:, :, None] & vb[:, None, :], dist, np.inf)
-        a_ok = np.where(va, dist.min(axis=2) <= tol, True).all(axis=1)
-        b_ok = np.where(vb, dist.min(axis=1) <= tol, True).all(axis=1)
-        bad += int(np.sum(~(a_ok & b_ok)))
+        k = va.sum(axis=1)
+        same = k == vb.sum(axis=1)
+        pos = np.arange(a.shape[1])[None, :]
+        match = np.zeros(len(a), dtype=bool)
+        for step in (1, -1):
+            for shift in range(b.shape[1]):
+                j = (shift + step * pos) % k[:, None]
+                dist = np.linalg.norm(a - np.take_along_axis(b, j[..., None], axis=1), axis=-1)
+                match |= (shift < k) & np.all(np.where(va, dist <= tol, True), axis=1)
+        bad += int(np.sum(~(same & match)))
     return bad
 
 

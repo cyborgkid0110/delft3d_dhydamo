@@ -790,6 +790,18 @@ def test_map_faces_must_equal_published_mesh_faces(tmp_path, rotate, shuffle):
     assert area[:5].tolist() == [450.0] * 5 and area[5] == 100.0
 
 
+def test_map_face_with_same_vertices_but_other_edges_is_rejected(tmp_path):
+    # concave quadrilateral: 0-1-2-3 encloses 40 m2, 0-1-3-2 over the same four points encloses 20 m2
+    v = [(0.0, 0.0), (10.0, 0.0), (0.0, 10.0), (2.0, 2.0)]
+    net, mp = tmp_path / "net.nc", tmp_path / "map.nc"
+    _write_polygon_map(net, [v])
+    _write_polygon_map(mp, [[v[0], v[1], v[3], v[2]]])
+    with pytest.raises(sc.StageError, match="published mesh"):
+        st.match_map_faces_to_mesh(mp, net)
+    _write_polygon_map(mp, [[v[2], v[1], v[0], v[3]]])  # reversed and rotated windings are the same polygon
+    assert st.match_map_faces_to_mesh(mp, net).tolist() == [0]
+
+
 @pytest.mark.parametrize("defect", ["shrunk", "one_vertex_moved", "face_dropped", "face_swapped_for_other"])
 def test_map_faces_differing_from_published_mesh_are_rejected(tmp_path, defect):
     net, _, _, polys = _mesh_pair(tmp_path)
