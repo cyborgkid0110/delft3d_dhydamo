@@ -628,10 +628,21 @@ def _vertex_mean(poly, valid):
     return (poly * w).sum(axis=1) / valid.sum(axis=1)[:, None]
 
 
+def _pad_width(poly, valid, width):
+    extra = width - poly.shape[1]
+    if extra <= 0:
+        return poly, valid
+    return (np.concatenate([poly, np.repeat(poly[:, :1], extra, axis=1)], axis=1),
+            np.concatenate([valid, np.zeros((len(valid), extra), dtype=bool)], axis=1))
+
+
 def _faces_differ(poly_a, valid_a, poly_b, valid_b, tol, chunk=50_000):
     """Count faces whose vertex cycles differ by more than tol; start vertex and winding direction are irrelevant."""
     if not (np.all(valid_a[:, 1:] <= valid_a[:, :-1]) and np.all(valid_b[:, 1:] <= valid_b[:, :-1])):
         raise sc.StageError("face_nodes hold fill values before real nodes")
+    width = max(poly_a.shape[1], poly_b.shape[1])
+    poly_a, valid_a = _pad_width(poly_a, valid_a, width)
+    poly_b, valid_b = _pad_width(poly_b, valid_b, width)
     bad = 0
     for lo in range(0, len(poly_a), chunk):
         a, va = poly_a[lo : lo + chunk], valid_a[lo : lo + chunk]

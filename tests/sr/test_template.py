@@ -819,3 +819,14 @@ def test_map_faces_differing_from_published_mesh_are_rejected(tmp_path, defect):
     _write_polygon_map(mp, mapped)
     with pytest.raises(sc.StageError, match="published mesh"):
         st.match_map_faces_to_mesh(mp, net)
+
+
+@pytest.mark.parametrize("published_vertices", [3, 4])
+def test_map_face_vertex_count_mismatch_is_a_stage_error(tmp_path, published_vertices):
+    tri = [(0.0, 0.0), (9.0, 0.0), (0.0, 9.0)]
+    quad = [(0.0, 0.0), (9.0, 0.0), (9.0, 9.0), (0.0, 9.0)]
+    net, mp = tmp_path / "net.nc", tmp_path / "map.nc"
+    _write_polygon_map(net, [tri if published_vertices == 3 else quad])
+    _write_polygon_map(mp, [quad if published_vertices == 3 else tri])
+    with pytest.raises(sc.StageError, match="published mesh"):
+        st.match_map_faces_to_mesh(mp, net)
