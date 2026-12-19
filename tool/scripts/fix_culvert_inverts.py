@@ -16,7 +16,12 @@ An invert is invalid when it is NaN, or <= 0 and more than --max-depth (12.2 m =
 the DEM at that culvert end (or no DEM there). Neither test alone: the outlet area near Buffalo
 Bayou has valid levels just below 0 with the ground at 1-3 m, and sub2 has trunk lines 12-14 m
 deep that agree with their manholes. An end <= 0 whose other end is invalid is invalid too (the
-same placeholder, e.g. DU_484017 at -2.95 m at its outfall). An invalid end takes, in this order:
+same placeholder, e.g. DU_484017 at -2.95 m at its outfall).
+An invert is also invalid when it lies above the ground: above the streetlevel of the storage
+node at that end (within --snap-node), or, at an end without a node, more than --max-above (5 m)
+above the DEM (White Oak Bayou: ~1000 culverts 10-30 m above the ground, e.g. gravity_main
+483460 with UPELEV 210 ft where the ground is 101 ft; outfalls 2-5 m above a channel bed, where
+the DEM is the bed, are plausible and kept). An invalid end takes, in this order:
   1. the bedlevel of a storage node (manhole/inlet) within --snap-node (0.5 m),
   2. the lowest valid invert of other culvert ends at the same point (within --tol, 1 cm),
   3. the valid invert at the other end of the same culvert,
@@ -64,6 +69,8 @@ def main():
     ap.add_argument("dataset_dir", type=Path)
     ap.add_argument("--dem", type=Path, required=True, help="DEM in the dataset CRS, metres")
     ap.add_argument("--max-depth", type=float, default=12.2, help="max plausible depth below the DEM [m]")
+    ap.add_argument("--max-above", type=float, default=5.0,
+                    help="max height above the DEM of an end without a storage node [m]")
     ap.add_argument("--default-depth", type=float, default=3.0, help="depth below the DEM of the last rule [m]")
     ap.add_argument("--snap-node", type=float, default=0.5, help="storage node distance of rule 1 [m]")
     ap.add_argument("--tol", type=float, default=0.01, help="end-point matching distance of rule 2 [m]")
@@ -74,7 +81,8 @@ def main():
     gp = d / GPKG
     cul = gpd.read_file(gp, layer="duikersifonhevel", engine="pyogrio")
     sn = gpd.read_file(d / STORAGE_SHP, engine="pyogrio").to_crs(cul.crs)
-    bed = pd.read_csv(d / STORAGE_CSV).set_index("code")["bedlevel"]
+    sdata = pd.read_csv(d / STORAGE_CSV).drop_duplicates("code").set_index("code")
+    bed = sdata["bedlevel"]
     sn = sn[sn["code"].isin(bed.index)]
 
     m = len(cul)
@@ -85,7 +93,20 @@ def main():
     bad = ~np.isfinite(z) | ((z <= 0) & ~(np.isfinite(dem) & (dem - z <= a.max_depth)))
     other = np.r_[np.arange(m, 2 * m), np.arange(m)]
     bad |= (z <= 0) & bad[other]             # the other end of a placeholder pipe (e.g. at an outfall)
+    # above the ground: above the street of the node at the end, else > max-above over the DEM
+    nd, nj = cKDTree(np.c_[sn.geometry.x, sn.geometry.y]).query(ends, distance_upper_bound=a.snap_node)
+    has_node = np.isfinite(nd)
+    street = np.full(2 * m, np.nan)
+    street[has_node] = sdata["streetlevel"].reindex(sn["code"].to_numpy()[nj[has_node]]).to_numpy(float)
+    high = np.where(has_node & np.isfinite(street), z > street,
+                    np.isfinite(dem) & (z > dem + a.max_above)) & np.isfinite(z)
+    bad |= high
     new, rule = z.copy(), np.full(2 * m, "", dtype=object)
+
+    def too_high(i, v):                      # a replacement must not be above the ground either
+        if has_node[i] and np.isfinite(street[i]):
+            return v > street[i]
+        return np.isfinite(dem[i]) and v > dem[i] + a.max_above
 
     # 1. storage node within snap-node
     k = np.flatnonzero(bad)
@@ -97,11 +118,11 @@ def main():
     tree = cKDTree(ends)
     for i in np.flatnonzero(bad & (rule == "")):
         ok = [n for n in tree.query_ball_point(ends[i], a.tol) if not bad[n]]
-        if ok:
+        if ok and not too_high(i, z[ok].min()):
             new[i], rule[i] = z[ok].min(), "culvert end at the same point"
     # 3. other end of the same culvert, 4. DEM - default depth
     for i in np.flatnonzero(bad & (rule == "")):
-        if not bad[other[i]]:
+        if not bad[other[i]] and not too_high(i, z[other[i]]):
             new[i], rule[i] = z[other[i]], "other end"
         elif np.isfinite(dem[i]):
             new[i], rule[i] = dem[i] - a.default_depth, "DEM - default depth"
@@ -113,10 +134,14 @@ def main():
           + f"; not repaired {int(left.sum())}")
     ci = np.flatnonzero(bad) % m
     qa = gpd.GeoDataFrame({"code": cul["code"].to_numpy()[ci], "end": np.where(np.flatnonzero(bad) < m, "bov", "bene"),
-                           "old_invert": z[bad], "new_invert": new[bad], "dem": dem[bad], "rule": rule[bad]},
+                           "old_invert": z[bad], "new_invert": new[bad], "dem": dem[bad], "rule": rule[bad],
+                           "reason": np.where(high[bad], "above ground", "placeholder")},
                           geometry=shapely.points(ends[bad]), crs=cul.crs)
     if len(qa):
-        print(qa.drop(columns="geometry").round(2).to_string(index=False))
+        print(f"above ground {int(high.sum())} ends (with node: above street {int((high & has_node).sum())}, "
+              f"without node: > DEM + {a.max_above} m {int((high & ~has_node).sum())})")
+        with pd.option_context("display.max_rows", 40):
+            print(qa.drop(columns="geometry").round(2).to_string(index=False, max_rows=40))
 
     if not a.overwrite:
         print("\nnot written (pass --overwrite)")
@@ -125,9 +150,15 @@ def main():
         return
     bk = d / BACKUP
     bk.mkdir(exist_ok=True)
-    shutil.copy2(gp, bk / GPKG)
+    if not (bk / GPKG).exists():             # keep the backup of the first run
+        shutil.copy2(gp, bk / GPKG)
     cul[COLS[0]], cul[COLS[1]] = new[:m], new[m:]
     cul.to_file(gp, layer="duikersifonhevel", driver="GPKG", engine="pyogrio")
+    try:                                     # append to the QA layer of an earlier run
+        old = gpd.read_file(gp, layer="fixed_culvert_inverts", engine="pyogrio")
+        qa = pd.concat([old, qa], ignore_index=True)
+    except Exception:
+        pass
     qa.to_file(gp, layer="fixed_culvert_inverts", driver="GPKG", engine="pyogrio")
     print(f"written (backup in {bk})")
 

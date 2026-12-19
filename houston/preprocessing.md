@@ -100,9 +100,8 @@ Kết quả `D/output/`: `template.gpkg` (hydroobject, duikersifonhevel, gemaal,
 | 4.2 | `tool/scripts/resample_crosssections.py` | Mỗi branch R_ có trapezium riêng, bottomlevel từ DEM |
 | 4.3 | `tool/scripts/set_pipe_inverts.py` | Hạ invert của crosssection ống/cống xuống sàn storage node |
 | 4.4 | `houston/create_boundary_conditions.py <template.gpkg> --side both --prefix R` | Tạo BC ở mọi đầu hở của hydroobject (mực nước 0.1 m) |
-| 4.5 | `tool/scripts/collapse_short_branches.py` | Gộp branch < 2 m thành 1 node (D-Flow FM lỗi "grid points too close"); rồi **chạy lại 4.3** |
-| (khi cần) | `tool/scripts/fix_culvert_inverts.py ... --dem D/output/rasters/dem_32140.tif` | Sửa invert cống placeholder; chỉ cho dataset chuyển DAMO trước khi `fix_invalid_node_levels` có quy tắc đầu ống |
-| (khi cần) | `houston/setup_boundary_conditions.py` | Đặt type + giá trị hằng cho BC theo crosssection (Q = 0.85·v·A, BC mực nước…) |
+| 4.5 | `tool/scripts/collapse_short_branches.py` | Gộp branch < 2 m thành 1 node (D-Flow FM lỗi "grid points too close") |
+| 4.6 | `tool/scripts/fix_culvert_inverts.py ... --dem $D/output/rasters/dem_32140.tif` | Sửa invert cống sai: placeholder (≤ 0 và sâu > 12.2 m) và invert **trên mặt đất** (trên street level của node ở đầu đó, hoặc > DEM + 5 m nếu không có node; WOB v5: ~2850 cống). Thay bằng đáy storage node → invert đầu cống khác cùng điểm → đầu kia → DEM − 3 m. Rồi **chạy lại 4.3** |
 
 ```
 python tool/scripts/fill_storage_levels.py $D/output --overwrite
@@ -110,6 +109,7 @@ python tool/scripts/resample_crosssections.py $D/output --overwrite
 python tool/scripts/set_pipe_inverts.py $D/output --overwrite
 python houston/create_boundary_conditions.py $D/output/template.gpkg --side both --prefix R
 python tool/scripts/collapse_short_branches.py $D/output --overwrite
+python tool/scripts/fix_culvert_inverts.py $D/output --dem $D/output/rasters/dem_32140.tif --overwrite
 python tool/scripts/set_pipe_inverts.py $D/output --overwrite
 ```
 
@@ -122,20 +122,27 @@ python tool/scripts/set_pipe_inverts.py $D/output --overwrite
 | 5.1 | `tool/scripts/split_wob_submodels.py --data $D` | Chia `output/` → `submodels/sub1..N` (mỗi feature vào đúng 1 ROI, bỏ node đứng riêng) |
 | 5.2 | `tool/scripts/edit_submodel_branches.py <sub> --keep ... --remove ...` | Chỉnh tay biên submodel (giữ/xoá branch + đoạn nối) |
 | 5.3 | `tool/scripts/split_damo_t_junctions.py <sub> --source $D/Stormdrain.gpkg --overwrite` | Cắt T-junction còn sót trong submodel |
-| 5.4 | `houston/create_boundary_conditions.py <sub>/template.gpkg --side both --prefix R` | BC riêng từng submodel (code BC_1.. mỗi sub) |
+| 5.4 | `houston/create_boundary_conditions.py <sub>/template.gpkg --side both --prefix R` | BC ở mọi đầu R_ hở của submodel, kể cả đầu bị split cắt (code BC_1.. mỗi sub) |
 | 5.5 | `tool/scripts/collapse_short_branches.py <sub> --overwrite` | Gộp mảnh < 2 m sinh ra từ bước 5.3 |
-| 5.6 | `tool/scripts/add_cut_boundaries.py $D --overwrite` | BC tại chỗ split cắt sông (outflow = mực nước 0.1 m, inflow = Q 0, placeholder cho one-way coupling); ghi `sub*/cut_boundaries.csv` |
-| 5.7 | `tool/scripts/extend_bc_stubs.py <sub> --overwrite` | Kéo dài stub BC ngắn (< 20 m) để không giới hạn time step; chạy lại sau 5.6 |
+| 5.6 | `tool/scripts/extend_bc_stubs.py <sub> --overwrite` | Kéo dài stub BC ngắn (< 20 m) để không giới hạn time step |
+| 5.7 | `houston/setup_boundary_conditions.py <sub>/template.gpkg --direction topo --master $D/output ...` | Loại + giá trị BC theo hướng số hoá (line số hoá xuôi dòng): đầu `start` = thượng lưu → Q nền = 0.85·v·A ở 10% độ sâu bankfull; đầu `end` = hạ lưu → mực nước 0.1 m (cửa xả tự do). Mỗi điểm cắt có một phía Q, một phía mực nước. Cột `bed_check` / `--dem` chỉ để đối chiếu |
 
 ```
 python tool/scripts/split_wob_submodels.py --data $D
-for s in 1 2 3 4 5; do python tool/scripts/split_damo_t_junctions.py $D/submodels/sub$s --source $D/Stormdrain.gpkg --overwrite; done
-for s in 1 2 3 4 5; do python houston/create_boundary_conditions.py $D/submodels/sub$s/template.gpkg --side both --prefix R; done
-for s in 1 2 3 4 5; do python tool/scripts/collapse_short_branches.py $D/submodels/sub$s --overwrite; done
-python tool/scripts/add_cut_boundaries.py $D --overwrite
-for s in 1 2 3 4 5; do python tool/scripts/extend_bc_stubs.py $D/submodels/sub$s --overwrite; done
+SB=$D/submodels
+python tool/scripts/edit_submodel_branches.py $SB/sub2 --keep R_26967 R_230887 R_230888 R_230889 R_230890 R_230891 R_230892 R_230893 R_230894 R_201026 R_230713 R_230714 R_201153 R_29256 C_484832 --remove C_156956 --overwrite
+python tool/scripts/edit_submodel_branches.py $SB/sub3 --keep R_58749 R_230772 R_230773 R_230774 R_230775 C_484831 C_484830 C_484829 C_483428 R_81742 --overwrite
+python tool/scripts/edit_submodel_branches.py $SB/sub4 --remove R_197334 --keep C_3585 C_3589 C_3590 C_3592 C_3602 C_3605 R_29265 C_484609 C_303571 C_303572 C_303573 R_58819 --overwrite
+python tool/scripts/edit_submodel_branches.py $SB/sub5 --keep R_58765 R_231201 --remove C_303571 C_303572 C_303573 C_484609 --overwrite
+for s in 1 2 3 4 5; do
+  python tool/scripts/split_damo_t_junctions.py $SB/sub$s --source $D/Stormdrain.gpkg --overwrite
+  python houston/create_boundary_conditions.py $SB/sub$s/template.gpkg --side both --prefix R
+  python tool/scripts/collapse_short_branches.py $SB/sub$s --overwrite
+  python tool/scripts/extend_bc_stubs.py $SB/sub$s --overwrite
+  python houston/setup_boundary_conditions.py $SB/sub$s/template.gpkg --direction topo --master $D/output --waterlevel 0.1 --depth-fraction 0.1 --velocity 1.0
+done
 ```
-`edit_submodel_branches.py` (5.2) chạy ngay sau 5.1; các lệnh `--keep/--remove` cụ thể của sub2–sub5 xem lịch sử git của `preprocessing.txt`.
+`split_wob_submodels.py` giữ lại `mesh2d_net.nc` / `mesh_boundaries.gpkg` đã có trong `sub*/`, nên khi chỉ sửa 1D thì không cần dựng lại mesh (bước 6.1).
 
 ## 6. Mesh 2D, observation points, build model
 
@@ -143,7 +150,7 @@ for s in 1 2 3 4 5; do python tool/scripts/extend_bc_stubs.py $D/submodels/sub$s
 |---|---|---|
 | 6.1 | `houston/build_triangular_mesh.py --data $D --all-wob` | Mesh tam giác cuối cùng cho D-Flow FM (theo đường OSM + bờ kênh, trực giao hoá) → `sub*/mesh2d_net.nc`. Cần package `triangle`; sub2 lâu nhất. Một ROI: `--roi wob_regions.gpkg:white_oak_sub2 --out-dir <sub>` |
 | 6.2 | `houston/make_observation_points.py` | Trạm USGS trong region → `output/ObservationPoints.shp` (`code`, `locType`=1d). Cần thêm `observation_points: {source: ObservationPoints.shp}` vào `source.yaml` |
-| 6.3 | `tool/scripts/build_wob_submodel_model.py <sub> --rain-mm-h 150 --duration-h 3 --dt-min 5` | Build Delft3D-FM 1D2D của 1 submodel → `sub*/delft3d_model` (sub2 chạy riêng, các sub khác chạy song song được) |
+| 6.3 | `tool/scripts/build_wob_submodel_model.py <sub> --dt-min 15 --rain-event 2026-03-08T00:00/2026-03-08T03:00` | Build Delft3D-FM 1D2D của 1 submodel → `sub*/delft3d_model`. `--rain-event` (UTC): mưa MRMS 1 h trung bình trên `2D_extent.shp`, refdate = ngày bắt đầu, chạy START→END; không có thì mưa đều `--rain-mm-h` trong `--duration-h`. `--dt-min` = dtUser = dtMax = bước output |
 | 6.4 | `tool/scripts/partition_wob_submodel.py --all --ndomains 16` | Chia domain cho chạy MPI (chạy lại sau mỗi lần build 6.3); sinh `run_parallel.bat/.sh` |
 | 6.5 | `"G:\QGIS\QGIS 3.44.8\bin\python-qgis-ltr.bat" tool/scripts/build_wob_qgis_projects.py` | Tạo `sub*/sub*.qgz` để xem trong QGIS |
 

@@ -6,6 +6,9 @@ Script version of notebook/houston_wob_build.ipynb (see its header for the diffe
 the template); the map/plot cells are dropped. Run settings are CLI options and override build.json:
   initial water depth 0 (2D, 1D branches, manholes/inlets, ponds), uniform rainfall (default 50 mm/h),
   duration (default 3 h), user time step and map/his output step (default 5 min).
+  --rain-event START/END (UTC) instead uses the observed rain: MRMS MultiSensor QPE 1 h (raw/precip/
+  mrms_01h, fetch_precip.py) averaged over the submodel's 2D_extent.shp, refdate = the START day and
+  the run from START to END (as calibration/tools/build_openda_case.py).
 
 Run (conda env hydrolib_env), from the repo root:
     python tool/scripts/build_wob_submodel_model.py houston/houston_white_oak_bayou_v5_cleaned/submodels/sub1
@@ -64,6 +67,9 @@ ap.add_argument("--dem", type=Path, default=None,
                 help="DEM raster (default: the raster_dem of <submodels>/../output/source.yaml)")
 ap.add_argument("--rain-mm-h", type=float, default=50.0, help="uniform rainfall intensity [mm/h]")
 ap.add_argument("--duration-h", type=float, default=3.0, help="simulation duration [h]")
+ap.add_argument("--rain-event", default=None, metavar="START/END",
+                help="observed MRMS rain and run period, UTC, e.g. 2026-03-08T00:00/2026-03-08T03:00 "
+                     "(overrides --rain-mm-h / --duration-h)")
 ap.add_argument("--dt-min", type=float, default=5.0, help="user time step and map/his output step [min]")
 ap.add_argument("--slotw1d", type=float, default=0.01,
                 help="[geometry] slotw1D, Preissmann slot width of closed 1D profiles [m] (kernel default 0.001)")
@@ -140,12 +146,48 @@ def n_features(key):
     return pyogrio.read_info(str(sources[key]), layer=layers[key])["features"]
 
 
+def mrms_rain(polygon_file, start, end):
+    """MRMS 1 h QPE mean over the polygon: [(t, mm in (t - 1 h, t])] for every hour in (start, end]."""
+    import glob
+    from datetime import timedelta
+    from rasterio.features import geometry_mask
+    from rasterio.windows import from_bounds
+    folder = Path(__file__).resolve().parents[2] / "houston" / "raw" / "precip" / "mrms_01h"
+    poly = gpd.read_file(polygon_file).to_crs("EPSG:4326").union_all()
+    out, mask, win, t = [], None, None, start + timedelta(hours=1)
+    while t <= end:
+        hits = glob.glob(str(folder / f"{t:%Y%m%d}" / f"MRMS_MultiSensor_QPE_01H_Pass2_00.00_{t:%Y%m%d-%H%M%S}.grib2*"))
+        if not hits:
+            raise SystemExit(f"MRMS file for {t:%Y-%m-%d %H:%M} UTC missing in {folder} (fetch_precip.py)")
+        with rasterio.open(("/vsigzip/" if hits[0].endswith(".gz") else "") + hits[0]) as r:
+            if mask is None:
+                b = poly.bounds
+                win = from_bounds(b[0] - 0.02, b[1] - 0.02, b[2] + 0.02, b[3] + 0.02,
+                                  r.transform).round_offsets().round_lengths()
+                mask = ~geometry_mask([poly], (win.height, win.width), r.window_transform(win), all_touched=False)
+            a = r.read(1, window=win)[mask]
+        a = a[a >= 0]
+        out.append((t, float(a.mean()) if a.size else 0.0))
+        t += timedelta(hours=1)
+    return out
+
+
 build = load_build_config(data_path / "build.json")
+event = None
+if args.rain_event:
+    from datetime import datetime
+    event = [datetime.fromisoformat(s) for s in args.rain_event.split("/")]
+    event_refdate = event[0].replace(hour=0, minute=0, second=0, microsecond=0)
+    build["refdate"] = int(f"{event_refdate:%Y%m%d}")
+    args.duration_h = (event[1] - event[0]).total_seconds() / 3600.0
 # run settings (CLI): everything starts dry, constant rain, short event
 build.update(
     tstop=args.duration_h * 3600.0, map_interval=args.dt_min * 60.0, his_interval=args.dt_min * 60.0,
     global_init_depth=0.0, manhole_init_depth=0.0, lake_init_depth=0.0, initial_2d_waterdepth=0.0,
 )
+if event:
+    build["tstart"] = (event[0] - event_refdate).total_seconds()
+    build["tstop"] = (event[1] - event_refdate).total_seconds()
 sources, layers = load_sources(data_path / "source.yaml", build)
 # source.yaml was copied from the full dataset: point the mesh and the DEM at the right files
 sources["mesh2d_net"] = data_path / "mesh2d_net.nc"
@@ -341,6 +383,7 @@ print("orifices:", len(hydamo.orifices))
 
 fm = FMModel()
 fm.time.refdate = build["refdate"]
+fm.time.tstart = build.get("tstart", 0.0)
 fm.time.tstop = build["tstop"]
 fm.time.dtuser = args.dt_min * 60.0
 fm.time.dtmax = args.dt_min * 60.0
@@ -375,7 +418,7 @@ print(structures["structype"].value_counts() if "structype" in structures else s
 
 # observation points (none in this dataset unless added to source.yaml)
 if sources["observation_points"] is not None:
-    obs_points = gpd.read_file(sources["observation_points"])
+    obs_points = gpd.read_file(sources["observation_points"], layer=layers["observation_points"])
     hydamo.observationpoints.add_points(
         list(obs_points.geometry),
         list(obs_points["code"]),
@@ -825,15 +868,23 @@ extmodel.lateral = models.laterals_ext
 fm.external_forcing.extforcefilenew = extmodel
 
 rain_mm_day = args.rain_mm_h * 24.0   # mm/h -> mm/day
+ref = pd.Timestamp(str(build["refdate"]))
+rain_block = [[0.0, rain_mm_day], [60.0, rain_mm_day], [args.duration_h * 60.0, rain_mm_day]]
+if event:
+    # block-To: the value at t holds for (previous t, t]; MRMS hour t = rain in (t - 1 h, t]
+    rain = mrms_rain(data_path / "2D_extent.shp", event[0], event[1])
+    t0 = build["tstart"] / 60.0
+    rain_block = [[t0, rain[0][1] * 24.0]] + [[(t - event_refdate).total_seconds() / 60.0, mm * 24.0] for t, mm in rain]
+    print("rain [mm/h] (MRMS, mean over 2D_extent): " + ", ".join(f"{t:%H:%M} {mm:.2f}" for t, mm in rain))
 rain_forcing = ForcingModel(forcing=[TimeSeries(
     name="global",
     function="timeseries",
     timeinterpolation="block-To",
     quantityunitpair=[
-        QuantityUnitPair(quantity="time", unit="minutes since 2016-06-01 00:00:00"),
+        QuantityUnitPair(quantity="time", unit=f"minutes since {ref:%Y-%m-%d} 00:00:00"),
         QuantityUnitPair(quantity="rainfall", unit="mm day-1"),
     ],
-    datablock=[[0.0, rain_mm_day], [60.0, rain_mm_day], [args.duration_h * 60.0, rain_mm_day]],
+    datablock=rain_block,
 )])
 rain_forcing.filepath = Path("rainfall.bc")
 extmodel.meteo = [Meteo(quantity="rainfall", forcingfile=rain_forcing, forcingfiletype=MeteoForcingFileType.bcascii)]
