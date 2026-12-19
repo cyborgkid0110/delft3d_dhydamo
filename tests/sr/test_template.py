@@ -402,6 +402,24 @@ def test_check_pulse_clocks_requires_identical_timestamps_ending_at_plan():
     assert st.check_pulse_clocks([300, 900], [300, 900], 900)
 
 
+def test_map_times_are_decoded_against_their_reference_date(tmp_path):
+    def times(units):
+        path = tmp_path / "t.nc"
+        with netCDF4.Dataset(path, "w") as ds:
+            ds.createDimension("time", 2)
+            t = ds.createVariable("time", "f8", ("time",))
+            t.units = units
+            t[:] = [0.0, 900.0]
+        with netCDF4.Dataset(path) as ds:
+            return st._time_seconds(ds["time"], path)
+
+    assert times("seconds since 2026-01-01 00:00:00").tolist() == [0.0, 900.0]
+    assert times("minutes since 2026-01-01 00:00:00").tolist() == [0.0, 54000.0]
+    assert times("seconds since 2026-01-02 00:00:00").tolist() == [86400.0, 87300.0]
+    assert st.check_pulse_clocks(times("seconds since 2026-01-01"), times("seconds since 2026-01-02"), 900)
+    assert st.check_pulse_clocks(times("seconds since 2026-01-02"), times("seconds since 2026-01-02"), 900)
+
+
 def test_verify_template_20_partitions_and_rejects_defects(tmp_path):
     tpl = _build_mini_template(tmp_path / "tpl", ranks=20)
     st.write_manifest(tpl, mesh="coarse", ranks=20, seed=42, dt_s=900)

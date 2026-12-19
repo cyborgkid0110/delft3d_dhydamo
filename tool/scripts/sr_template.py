@@ -34,7 +34,7 @@ PULSE_PREWET_M = 0.05
 PULSE_TOL = 0.05
 PULSE_DEPTH_TOL_M = 1e-6  # control and active start from the same stored depth to this absolute tolerance
 PULSE_CLOCK_TOL_S = 1e-6
-_TIME_UNIT_S = {"second": 1.0, "minute": 60.0, "hour": 3600.0, "day": 86400.0}
+PULSE_REF_DATE = "2026-01-01 00:00:00"  # MDU refDate 20260101; map times are decoded against it
 MIN_VALID_BED_M = -50.0
 MIN_WET_DEPTH_M = 1e-6
 
@@ -437,7 +437,7 @@ def _write_pulse_case(case_dir, net_src, manning_src, infilt_src, *, active, rai
     (fm / "rainfall.bc").write_text(
         "[General]\nfileVersion = 1.01\nfileType = boundConds\n\n"
         "[Forcing]\nname = global\nfunction = timeseries\ntimeInterpolation = block-To\n"
-        "quantity = time\nunit = seconds since 2026-01-01 00:00:00\n"
+        f"quantity = time\nunit = seconds since {PULSE_REF_DATE}\n"
         "quantity = rainfall\nunit = mm day-1\n"
         f"0.0 {rain_mm_day:.10g}\n"
         f"{seconds:.10g} {rain_mm_day:.10g}\n",
@@ -496,10 +496,17 @@ def _write_pulse_case(case_dir, net_src, manning_src, infilt_src, *, active, rai
 
 
 def _time_seconds(var, map_path):
-    unit = str(getattr(var, "units", "")).split(" since ", 1)[0].strip().lower().rstrip("s")
-    if unit not in _TIME_UNIT_S:
-        raise sc.StageError(f"{map_path}: unsupported time units {getattr(var, 'units', None)!r}")
-    return np.asarray(var[:], dtype=float) * _TIME_UNIT_S[unit]
+    """Decode a map time variable to seconds after the pulse reference date, applying its units and reference."""
+    units = getattr(var, "units", None)
+    calendar = getattr(var, "calendar", "standard")
+    epoch = "seconds since 1970-01-01 00:00:00"
+    try:
+        dates = netCDF4.num2date(np.asarray(var[:], dtype=float), units, calendar)
+        absolute = np.asarray(netCDF4.date2num(dates, epoch, calendar), dtype=float)
+        ref = float(netCDF4.date2num(netCDF4.num2date(0, f"seconds since {PULSE_REF_DATE}", calendar), epoch, calendar))
+    except (TypeError, ValueError, AttributeError) as exc:
+        raise sc.StageError(f"{map_path}: cannot decode time units {units!r}: {exc}") from exc
+    return absolute - ref
 
 
 def check_pulse_clocks(times_control, times_active, seconds, tol=PULSE_CLOCK_TOL_S):
