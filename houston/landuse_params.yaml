@@ -1,0 +1,38 @@
+# Uncalibrated 2D roughness and infiltration table; copy to $R/landuse_params.yaml (config key `params`).
+version: 1
+calibrated: false
+crs: EPSG:32140
+sources:  # paths relative to the dataset root D
+  parcels: {file: LandbaseAndRoads.gpkg, layer: parcels_landuse, id: HCAD_NUM, label: group_dscr}
+  roads: {file: OSM_Roads.gpkg, layer: roads, highway: highway}
+classes:  # a face takes the class of its containing parcel (lowest id on overlap), else road, else open
+  road:
+    manning_n: 0.016
+    pervious_fraction: 0.0
+    groups: []
+  residential:
+    manning_n: 0.08
+    pervious_fraction: 0.40
+    groups: [Single-Family Residential, Multi-Family Residential]
+  commercial:
+    manning_n: 0.05
+    pervious_fraction: 0.15
+    groups: [Commercial, Industrial, Office, Public & Institutional, Transportation & Utility]
+  open:
+    manning_n: 0.05
+    pervious_fraction: 0.90
+    groups: [Undeveloped, Park & Open Spaces, Agriculture Production]
+road_half_width_m:  # OSM highway value (without _link) -> buffer half width; other values are not roads
+  motorway: 15
+  trunk: 12
+  primary: 10
+  secondary: 9
+  tertiary: 8
+  residential: 6
+  unclassified: 6
+  living_street: 5
+  service: 4
+infiltration:  # effective capacity = pervious_rate_mm_h * pervious_fraction; proposed, not calibrated
+  hsg: D
+  pervious_rate_mm_h: 2.5
+  bounds_mm_h: [1.0, 4.0]
