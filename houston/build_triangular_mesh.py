@@ -24,6 +24,7 @@ Usage
   python build_triangular_mesh.py [--data DIR] [--bbox xmin ymin xmax ymax] [--stage roads|channels|partition|mesh]
                                   [--reuse] [--from-faces] [--pslg-snap M] [--min-seg M] [--ortho O I B S]
                                   [--no-ortho] [--min-cell-area M2] [--max-cos C] [--small-link F]
+                                  [--size-scale F] [--qa-json PATH]
 Outputs (in DIR): mesh_boundaries.gpkg (roads/channels/faces layers), mesh2d_net.nc
 Requires the `triangle` package (pip install triangle).
 """
@@ -175,20 +176,34 @@ def zones(reg, aoi):
     return [(z, p) for z, p in out if not p.is_empty]   # ROI mode: region == AOI -> no bands
 
 
-def face_size(cls, zone):
+def check_size_scale(size_scale):
+    if not (np.isfinite(size_scale) and size_scale > 0):
+        raise ValueError(f"size scale must be a finite number > 0, got {size_scale!r}")
+    return float(size_scale)
+
+
+def face_size(cls, zone, size_scale=1.0):
+    check_size_scale(size_scale)
     if cls == "channel":
         return np.nan
-    return H_AOI[cls] if zone == "aoi" else H_OUT[cls][zone]
+    return (H_AOI[cls] if zone == "aoi" else H_OUT[cls][zone]) * size_scale
 
 
-def classify(faces, roads, chan, zl):
+def check_faces_scale(f, size_scale):
+    """Exit when the h column of a faces layer was not built with this size scale."""
+    want = np.array([face_size(c, z if z == "aoi" else int(z), size_scale) for c, z in zip(f.cls, f.zone)])
+    if not np.allclose(f.h.values.astype(float), want, rtol=1e-9, equal_nan=True):
+        raise SystemExit(f"--from-faces: the faces layer was not built with --size-scale {size_scale:g}")
+
+
+def classify(faces, roads, chan, zl, size_scale=1.0):
     pts = shapely.point_on_surface(faces)
     cls = np.where(shapely.contains(chan, pts), "channel", np.where(shapely.contains(roads, pts), "road", "block"))
     zone = np.empty(len(faces), dtype=object)
     for zid, zp in zl:
         zone[shapely.contains(zp, pts)] = zid
     zone[pd.isna(zone)] = 0
-    h = np.array([face_size(c, z) for c, z in zip(cls, zone)])
+    h = np.array([face_size(c, z, size_scale) for c, z in zip(cls, zone)])
     return gpd.GeoDataFrame({"cls": cls, "zone": zone.astype(str), "h": h}, geometry=faces, crs=CRS)
 
 
@@ -256,13 +271,13 @@ def resample(line, h, corner_deg=30.0, min_seg=MIN_SEG):
     return LineString(out)
 
 
-def build_partition(reg, aoi, roads, chan, min_seg=MIN_SEG):
+def build_partition(reg, aoi, roads, chan, min_seg=MIN_SEG, size_scale=1.0):
     zl = zones(reg, aoi)
     roads = roads.intersection(aoi.buffer(ROAD_MAX_DIST, quad_segs=8))
     lines = [reg.boundary, roads.boundary, chan.boundary] + [zp.boundary for _, zp in zl]
     faces = polygonize(lines)
     faces = faces[shapely.contains(reg, shapely.point_on_surface(faces))]   # no slivers outside the region
-    f = classify(faces, roads, chan, zl)
+    f = classify(faces, roads, chan, zl, size_scale)
     log(f"partition: {len(f)} faces ({(f.cls == 'road').sum()} road, {(f.cls == 'block').sum()} block, "
         f"{(f.cls == 'channel').sum()} channel)")
     f = merge_slivers(f)
@@ -744,6 +759,29 @@ def _convex(x, y, m, strict=False):
     return bool((cr > tol).all() if strict else (cr >= -tol).all())
 
 
+def write_qa(path, opt, f, m, chk, cos, dl, area):
+    """Machine-readable mesh QA: counts, land coverage and flow link lengths."""
+    import json
+    nn = np.asarray(m.nodes_per_face)
+    land = f[f.cls != "channel"]
+    ok = np.isfinite(cos)
+    p5, p50, p95 = (float(v) for v in np.nanpercentile(dl, [5, 50, 95]))
+    qa = {"size_scale": opt.get("size_scale", 1.0),
+          "counts": {"nodes": int(m.node_x.size), "edges": int(m.edge_x.size), "faces": int(m.face_x.size),
+                     "triangles": int((nn == 3).sum()), "quads": int((nn == 4).sum()), "other": int((nn > 4).sum()),
+                     "partition_faces": {c: int((f.cls == c).sum()) for c in ("road", "block", "channel")}},
+          "checks": chk,
+          "coverage": {"mesh_km2": float(area.sum() / 1e6), "land_faces_km2": float(land.area.sum() / 1e6),
+                       "channel_km2": float(f[f.cls == "channel"].area.sum() / 1e6)},
+          "links": {"n": int(ok.sum()), "len_min": float(np.nanmin(dl)), "len_p5": p5, "len_p50": p50, "len_p95": p95,
+                    "max_cos": float(np.nanmax(cos)), "n_cos_gt_0.5": int((cos[ok] > 0.5).sum())}}
+    qa["coverage"]["ratio"] = qa["coverage"]["mesh_km2"] / qa["coverage"]["land_faces_km2"]
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(qa, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    log("qa written", path)
+
+
 def build_mesh(f, out_nc, opt=None):
     """One constrained quality triangulation (Triangle) of all road/block faces: every face
     boundary is a fixed segment, so neighbouring faces share nodes by construction; channel
@@ -806,10 +844,19 @@ def build_mesh(f, out_nc, opt=None):
         log(f"WARNING: {(cos > 0.5).sum()} links |cos| > 0.5: a sequential D-Flow FM run needs cosphiutrsh")
     net.to_file(Path(out_nc))
     log("saved", out_nc)
+    if opt.get("qa"):
+        write_qa(opt["qa"], opt, f, m, chk, cos, dl, area)
     return x, y, C
 
 
 # ----------------------------------------------------------------------------- main
+def _size_scale_arg(text):
+    try:
+        return check_size_scale(float(text))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default="houston_white_oak_bayou_v3_cleaned")
@@ -826,6 +873,9 @@ def main():
     ap.add_argument("--all-wob", action="store_true",
                     help="mesh every white_oak_sub<k> layer of <data>/wob_regions.gpkg into <data>/submodels/sub<k>/")
     ap.add_argument("--out", default=None, help="output prefix (default <data>/mesh)")
+    ap.add_argument("--size-scale", type=_size_scale_arg, default=1.0,
+                    help="multiply every road/block target size by this factor (channel banks keep H_BANK; default %(default)s)")
+    ap.add_argument("--qa-json", default=None, help="write machine-readable mesh QA (counts, coverage, link lengths) here")
     g = ap.add_argument_group("small cells / orthogonality (the written mesh is final: no further orthogonalization)")
     g.add_argument("--pslg-snap", type=float, default=PSLG_SNAP,
                    help="merge PSLG vertices / vertex-segment gaps closer than this [m] (default %(default)s)")
@@ -863,7 +913,7 @@ def main():
                     raise SystemExit(f"sub{i}: mesh step failed (exit {pr.returncode})")
         return
     opt = {"snap": a.pslg_snap, "ortho": None if a.no_ortho else (*map(int, a.ortho[:3]), a.ortho[3]),
-           "min_cell_area": a.min_cell_area, "max_cos": a.max_cos, "small_link": a.small_link, "max_cell_nodes": a.max_cell_nodes}
+           "qa": a.qa_json, "size_scale": a.size_scale, "min_cell_area": a.min_cell_area, "max_cos": a.max_cos, "small_link": a.small_link, "max_cell_nodes": a.max_cell_nodes}
     log("options:", " ".join(f"{k}={v}" for k, v in vars(a).items()))
     pre = a.out or D + ("mesh_test" if a.bbox else "mesh")
     gp = pre + "_boundaries.gpkg"
@@ -873,7 +923,9 @@ def main():
         os.makedirs(a.out_dir, exist_ok=True)
         gp, out_nc = a.out_dir.rstrip("/\\") + "/mesh_boundaries.gpkg", a.out_dir.rstrip("/\\") + "/mesh2d_net.nc"
     if a.from_faces:
-        build_mesh(gpd.read_file(gp, layer="faces"), out_nc, opt)
+        f = gpd.read_file(gp, layer="faces")
+        check_faces_scale(f, a.size_scale)
+        build_mesh(f, out_nc, opt)
         return
     if a.roi:
         f_, l_ = a.roi.rsplit(":", 1)
@@ -900,7 +952,7 @@ def main():
         chan = build_channels(D, reg); save(chan, "channels")
     if a.stage == "channels":
         return
-    f = build_partition(reg, aoi, roads, chan, a.min_seg)
+    f = build_partition(reg, aoi, roads, chan, a.min_seg, a.size_scale)
     f.to_file(gp, layer="faces", driver="GPKG")
     if a.stage == "partition":
         return
