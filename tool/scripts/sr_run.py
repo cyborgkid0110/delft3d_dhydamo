@@ -1,11 +1,13 @@
 """Private per-event run folders from an immutable template, the run clock and output validation."""
 import fnmatch
+import functools
 import hashlib
 import json
 import os
 import posixpath
 import re
 import shutil
+import threading
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
@@ -467,6 +469,19 @@ def _dia_check(out, rank, duration_s, errors):
     return text.count(_NO_CONVERGENCE)
 
 
+NETCDF_LOCK = threading.RLock()  # netCDF4/HDF5 is not thread-safe: concurrent reads crash the process
+
+
+def _netcdf_serialized(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with NETCDF_LOCK:
+            return fn(*args, **kwargs)
+
+    return wrapper
+
+
+@_netcdf_serialized
 def validate_run(run, event, ranks, *, crs=CRS, dt_s=DT_S, tol_m=1e-6, max_depth_m=100.0, wet_m=0.01, expect_mesh=None):
     """Check a finished run against the event clock and what flood-sr prepare needs; writes run/validation.json."""
     run, ranks = Path(run), int(ranks)
