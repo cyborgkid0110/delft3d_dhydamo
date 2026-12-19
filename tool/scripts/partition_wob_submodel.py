@@ -34,6 +34,7 @@ Run (conda env hydrolib_env), from the repo root:
     python tool/scripts/partition_wob_submodel.py --all --ndomains 16 [--dry-run]
 Then on the compute machine, in <sub>/delft3d_model: run_parallel.bat or ./run_parallel.sh
 """
+import hashlib
 import os
 import re
 import sys
@@ -130,6 +131,21 @@ def stale_partition_files(fm_dir, mdu_stem):
     pats = [rf"^{re.escape(mdu_stem)}_\d{{4}}\.(mdu|cache)$", r"^.+_\d{4}_net\.nc$",
             r"^DFM_interpreted_idomain_.+\.nc$"]
     return sorted(p for p in fm_dir.iterdir() if p.is_file() and any(re.match(r, p.name) for r in pats))
+
+
+def _load_sr_modules():
+    if str(_REPO) not in sys.path:
+        sys.path.insert(0, str(_REPO))
+    from tool.scripts import sr_common, sr_engine
+    return sr_common, sr_engine
+
+
+def _is_published_template(model_dir, fm_dir):
+    markers = ("_SUCCESS.json", "manifest.json")
+    for base in (model_dir, model_dir.parent):
+        if any((base / m).exists() for m in markers):
+            return True
+    return not os.access(model_dir, os.W_OK) or not os.access(fm_dir, os.W_OK)
 
 
 # ---------------------------------------------------------------- engine
@@ -244,6 +260,9 @@ def partition_model(model_dir, args):
         print(f"  WARNING: MDU lines {long_lines} exceed {MDU_LINE_MAX} chars and get truncated in the partitioned MDUs")
     print(f"  component {name}: {mdu.relative_to(model_dir)}, netFile = {netfile}")
 
+    if _is_published_template(model_dir, fm_dir):
+        raise RuntimeError(f"refusing to partition or clean published/read-only template: {model_dir}")
+
     # 1. net file name *_net.nc
     if not is_partitionable_netname(Path(netfile).name):
         new = (Path(netfile).parent / f"{mdu.stem}_net.nc").as_posix()
@@ -266,25 +285,58 @@ def partition_model(model_dir, args):
     # 3. partition. A subdomain without any 1D network (METIS can cut a pure 2D piece at a high
     # domain count) makes that rank fail on every 1D structure and the run die at initialization
     # (sub4, 48 domains); such a partitioning is redone with another METIS seed.
-    exe, env = engine_command(args.engine_bin)
-    if not args.dry_run and not exe.is_file():
-        raise FileNotFoundError(f"D-Flow FM executable not found: {exe} (use --engine-bin)")
+    docker_config = getattr(args, "docker_config", None)
+    docker_cfg = None
+    sr_engine = None
+    if docker_config is not None:
+        sr_common, sr_engine = _load_sr_modules()
+        docker_cfg = sr_common.load_config(docker_config)
+        working_subdir = fm_dir.relative_to(model_dir).as_posix()
+        slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", model_dir.name).strip("._") or "model"
+        path_hash = hashlib.sha256(str(model_dir.resolve()).encode("utf-8")).hexdigest()[:8]
+    else:
+        exe, env = engine_command(args.engine_bin)
+        if not args.dry_run and not exe.is_file():
+            raise FileNotFoundError(f"D-Flow FM executable not found: {exe} (use --engine-bin)")
     has_1d = net_has_1d(fm_dir / netfile)
     for attempt in range(args.retries + 1):
         seed = args.seed + attempt if (args.seed or attempt) else 0
         opts = f"ndomains={args.ndomains}:contiguous={int(args.contiguous)}:method={args.method}:icgsolver={args.icgsolver}"
         if seed:
             opts += f":seed={seed}"
-        cmd = [str(exe), f"--partition:{opts}", mdu.name]
-        print(f"  (cd {fm_dir}) {' '.join(cmd)}")
+        if docker_cfg is not None:
+            container_name = f"sr-part-{slug[:28]}-{path_hash}-{attempt}"
+            cmd = sr_engine.docker_argv(
+                docker_cfg,
+                model_dir,
+                "partition",
+                container_name,
+                cpus=None,
+                partition_args=(f"--partition:{opts}", mdu.name),
+                working_subdir=working_subdir,
+                ranks=args.ndomains,
+            )
+            print(f"  [docker:{container_name}] {' '.join(cmd)}")
+        else:
+            cmd = [str(exe), f"--partition:{opts}", mdu.name]
+            print(f"  (cd {fm_dir}) {' '.join(cmd)}")
         if args.dry_run:
             print(f"  dry run: would write {mdu.stem}_0000..{args.ndomains - 1:04d}.mdu, "
                   f"{net_base}_0000..{args.ndomains - 1:04d}_net.nc, {PARALLEL_DIMR}, run_parallel.bat/.sh")
             return
         log = fm_dir / "partition.log"
-        with open(log, "w") as f:
-            rc = subprocess.run(cmd, cwd=fm_dir, env=env, stdout=f, stderr=subprocess.STDOUT).returncode
-        text = log.read_text(errors="replace")
+        if docker_cfg is not None:
+            ev = sr_engine.run_container(
+                cmd,
+                name=container_name,
+                log_path=log,
+                evidence_path=fm_dir / "partition_container.json",
+            )
+            rc = ev["returncode"]
+        else:
+            with open(log, "w") as f:
+                rc = subprocess.run(cmd, cwd=fm_dir, env=env, stdout=f, stderr=subprocess.STDOUT).returncode
+        text = log.read_text(errors="replace") if log.is_file() else ""
         if rc != 0:
             raise RuntimeError(f"partitioner exit code {rc}, see {log}")
         if "Retrying partitioning now with" in text:
@@ -333,11 +385,15 @@ def partition_model(model_dir, args):
 
     # 5. parallel dimr config and run scripts
     dimr_path = write_parallel_dimr(model_dir, name, working_dir, input_file, args.ndomains)
+    if docker_cfg is not None:
+        report = sr_engine.verify_partition(model_dir, args.ndomains, icgsolver=args.icgsolver)
+        if not report["ok"]:
+            raise RuntimeError(f"partition verification failed: {'; '.join(report['errors'])}")
     bat, sh = write_run_scripts(model_dir, args.ndomains, args.engine_bin)
     print(f"  wrote {dimr_path.name}, {bat.name}, {sh.name} (sequential dimr_config.xml / run.bat unchanged)")
 
 
-def main():
+def _build_parser():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("models", nargs="*", type=Path, help="submodel folders (subN) or their delft3d_model folders")
     ap.add_argument("--all", action="store_true", help=f"all {DEFAULT_SUBMODELS}/sub*/delft3d_model")
@@ -354,12 +410,26 @@ def main():
                     help="re-partition with the next METIS seed while a subdomain has no 1D network (default 10)")
     ap.add_argument("--engine-bin", type=Path, default=DEFAULT_ENGINE_BIN,
                     help="Delft3D FM x64/bin folder with dflowfm-cli.exe and run_dimr_parallel.bat")
+    ap.add_argument("--docker-config", type=Path, default=None,
+                    help="SR config YAML; run the partitioner inside Docker instead of the native binary")
     ap.add_argument("--keep-idomain", action="store_true", help="keep DFM_interpreted_idomain_*.nc (partition view)")
     ap.add_argument("--dry-run", action="store_true", help="only report what would be done")
+    return ap
+
+
+def parse_args(argv=None):
+    ap = _build_parser()
+    args = ap.parse_args(argv)
+    if args.ndomains < 2:
+        ap.error("--ndomains must be >= 2")
+    return args
+
+
+def main():
+    ap = _build_parser()
     args = ap.parse_args()
     if args.ndomains < 2:
         ap.error("--ndomains must be >= 2")
-
     paths = list(args.models)
     if args.all:
         paths += sorted((p for p in args.submodels.glob("sub*") if (p / "delft3d_model").is_dir()),
