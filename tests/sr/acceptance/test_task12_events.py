@@ -12,7 +12,7 @@ from shapely.geometry import box
 
 from tool.scripts import sr_events as ev
 from tool.scripts import sr_precip as precip
-from tool.scripts.sr_common import StageError
+from tool.scripts.sr_common import StageError, load_config
 
 
 H = timedelta(hours=1)
@@ -170,18 +170,17 @@ def test_bc_accepted_by_committed_sr_run_and_end_to_end_publish_verify(tmp_path,
             "status": "ok", "source_url": f"https://example.test/{stamp(cur)}", "sha256": "aa", "error": None,
         })
         cur += H
+    (dataset / "wob_regions.gpkg").touch()
+    key = precip._source_fingerprint(load_config(cfg_path), "stage4")
     by_month = {}
     for r in rows:
         by_month.setdefault(r["end_utc"][:7], []).append(r)
     for ym, mrows in by_month.items():
-        precip._publish_month(dataset / "sr" / "rain" / "stage4" / f"{ym}.csv", mrows, "fp")
-    (dataset / "sr" / "rain" / "coverage.json").write_text(
-        json.dumps({
-            "fingerprint": "fp", "requested_start_utc": stamp(start), "requested_end_utc": stamp(stop),
-            "buffer_hours": buf, "months": {ym: {"counts": {}, "gaps": {}} for ym in by_month},
-        }),
-        encoding="utf-8",
-    )
+        precip._publish_month(dataset / "sr" / "rain" / "stage4" / f"{ym}.csv", mrows, key)
+    precip._write_report(dataset / "sr" / "rain" / "coverage.json", "stage4", {
+        "fingerprint": key, "requested_start_utc": stamp(start), "requested_end_utc": stamp(stop),
+        "buffer_hours": buf, "months": {ym: {"counts": {}, "gaps": {}} for ym in by_month},
+    })
 
     # Non-divisible 3h Atlas 14 depths (211/3 = 70.333333...) test BC integral precision within 1e-6 mm.
     depth = {1: [81, 96, 107, 120, 134, 156], 2: [106, 131, 150, 172, 199, 239], 3: [123, 155, 181, 211, 248, 305]}

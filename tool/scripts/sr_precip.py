@@ -9,9 +9,10 @@ import os
 import tempfile
 import time
 import zlib
-from collections import Counter
+from collections import ChainMap, Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from functools import partial
@@ -29,7 +30,7 @@ from shapely import segmentize
 from shapely.geometry import box
 from shapely.ops import transform
 
-from .sr_common import ConfigError, SrError, atomic_json, cli, fingerprint, safe_join, stage_lock
+from .sr_common import ConfigError, SrError, atomic_json, cli, file_sha256, fingerprint, safe_join, stage_lock
 
 
 STAGE4_URL = "https://mesonet.agron.iastate.edu/archive/data/{yyyy}/{mm}/{dd}/stage4/ST4.{yyyymmddhh}.01h.grib"
@@ -488,7 +489,7 @@ def _gap_detail(row, label):
     return f"{label}: {detail}"
 
 
-def merge_series(mrms_rows, stage4_rows, hours=None) -> list[dict]:
+def merge_series(mrms_rows, stage4_rows, hours=None, *, include_observations=False) -> list[dict]:
     """Merge verified MRMS and Stage IV rows, preferring MRMS and recording source per hour."""
     mrms = _row_map(mrms_rows)
     stage4 = _row_map(stage4_rows)
@@ -496,33 +497,66 @@ def merge_series(mrms_rows, stage4_rows, hours=None) -> list[dict]:
     merged = []
     for end_utc in stamps:
         m_row, s_row = mrms.get(end_utc), stage4.get(end_utc)
-        picked = _verified_row(m_row, "mrms") or _verified_row(s_row, "stage4")
-        if picked is not None:
-            merged.append(picked)
-        else:
-            merged.append({
-                "end_utc": end_utc, "mm": None, "coverage": None, "status": "unavailable",
-                "source": None, "source_url": None, "sha256": None,
-                "error": f"{_gap_detail(m_row, 'mrms')}; {_gap_detail(s_row, 'stage4')}",
-            })
+        m_obs = _verified_row(m_row, "mrms")
+        s_obs = _verified_row(s_row, "stage4")
+        picked = m_obs or s_obs or {
+            "end_utc": end_utc, "mm": None, "coverage": None, "status": "unavailable",
+            "source": None, "source_url": None, "sha256": None,
+            "error": f"{_gap_detail(m_row, 'mrms')}; {_gap_detail(s_row, 'stage4')}",
+        }
+        if include_observations:
+            picked = {**picked, "observations": {"mrms": m_obs, "stage4": s_obs}}
+        merged.append(picked)
     return merged
 
 
-def load_merged_series(cfg, start=None, end_exclusive=None, buffer_hours=None) -> list[dict]:
-    """Load checksum-verified monthly MRMS and Stage IV partitions and merge them."""
+@dataclass(frozen=True)
+class MergedCatalogue:
+    rows: list[dict]
+    study: tuple[datetime, datetime]
+    buffer_hours: int
+    inputs: dict
+
+
+def load_merged_series(cfg, start=None, end_exclusive=None, buffer_hours=None, *, include_details=False) -> list[dict] | MergedCatalogue:
+    """Load verified hourly rows, optionally with source observations, study bounds and input hashes."""
     rain = cfg.get("rain", {})
-    _, _, _, hours = _hour_range(rain, start, end_exclusive, buffer_hours)
+    rain_dir = safe_join(cfg["sr_root"], "rain")
+    report_path = rain_dir / "coverage.json"
+    start = rain.get("start") if start is None else start
+    end_exclusive = rain.get("end_exclusive") if end_exclusive is None else end_exclusive
+    buffer_hours = rain.get("dry_hours") if buffer_hours is None else buffer_hours
+    if None in (start, end_exclusive, buffer_hours):
+        report = _read_report(report_path)
+        sections = report.get("sources")
+        sections = sections if isinstance(sections, dict) else {}
+        study_report = ChainMap(*(section for section in (sections.get("stage4"), report, sections.get("mrms")) if isinstance(section, dict)))
+        start = study_report.get("requested_start_utc") if start is None else start
+        end_exclusive = study_report.get("requested_end_utc") if end_exclusive is None else end_exclusive
+        buffer_hours = study_report.get("buffer_hours", 0) if buffer_hours is None else buffer_hours
+    start_dt, stop_dt, buf, hours = _hour_range(rain, start, end_exclusive, buffer_hours)
     month_names = sorted({h.strftime("%Y-%m") for h in hours})
     roi_path, layer = _roi_spec(cfg)
-    loaded = {}
+    loaded, fingerprints, months = {}, {}, {}
     for source in ("mrms", "stage4"):
         folder = safe_join(cfg["sr_root"], f"rain/{source}")
         key = _source_fingerprint(cfg, source, roi_path, layer)
+        fingerprints[source] = key
         rows = {}
         for month in month_names:
-            rows.update(_cached_rows(folder / f"{month}.csv", key))
+            path = folder / f"{month}.csv"
+            rows.update(_cached_rows(path, key))
+            if include_details and path.is_file():
+                months[f"{source}/{path.name}"] = file_sha256(path)
         loaded[source] = rows
-    return merge_series(loaded["mrms"], loaded["stage4"], hours=hours)
+    merged = merge_series(loaded["mrms"], loaded["stage4"], hours=hours, include_observations=include_details)
+    if not include_details:
+        return merged
+    inputs = {
+        "fingerprints": fingerprints, "sources": list(fingerprints), "months": months,
+        "coverage_sha256": file_sha256(report_path) if report_path.is_file() else None,
+    }
+    return MergedCatalogue(merged, (start_dt, stop_dt), buf, inputs)
 
 
 def _catalogue(cfg, args, source=None):

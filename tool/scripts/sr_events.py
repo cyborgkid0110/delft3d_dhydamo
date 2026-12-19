@@ -25,7 +25,6 @@ from .sr_common import ConfigError, StageError, atomic_json, cli, file_sha256, f
 HOUR = timedelta(hours=1)
 DAY = timedelta(days=1)
 CLASS_ORDER = ("extreme", "heavy", "moderate")
-SOURCES = ("mrms", "stage4")
 DEFAULT_QUOTAS = {"train": 30, "val": 12, "test": 8}
 MM_DIGITS = 6
 BC_TOLERANCE_MM = 1e-6
@@ -480,73 +479,37 @@ def _rain_dir(cfg):
     return safe_join(cfg["sr_root"], "rain")
 
 
-Series = namedtuple("Series", "mm rows by_source study buffer inputs")
-
-
-def _obs(row, source):
-    return {
-        "end_utc": row["end_utc"], "mm": float(row["mm"]), "coverage": float(row["coverage"]), "status": "ok",
-        "source": source, "source_url": row["source_url"], "sha256": row["sha256"], "error": None,
-    }
-
-
-def load_series(cfg):
-    """Merge R/rain/<source>/YYYY-MM.csv per hour, first rain.sources entry winning; the one seam to replace with sr_precip's merge helper."""
-    rain, base = _rain(cfg), _rain_dir(cfg)
-    sources, report_path = tuple(rain.get("sources", SOURCES)), base / "coverage.json"
-    try:
-        report = json.loads(report_path.read_text(encoding="utf-8"))
-        key, buffer = report["fingerprint"], int(report["buffer_hours"])
-        start, stop = _hr(report["requested_start_utc"]), _hr(report["requested_end_utc"])
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        raise StageError(f"precipitation coverage report {report_path} is missing or unreadable (run sr_precip): {exc}") from exc
-    first, last = start - (buffer - 1) * HOUR, stop + buffer * HOUR
-    ends = [first + i * HOUR for i in range((last - first) // HOUR + 1)]
-    by_source, months = {}, {}
-    for source in sources:
-        found = {}
-        for path in sorted((base / source).glob("????-??.csv")):
-            months[f"{source}/{path.name}"] = file_sha256(path)
-            with path.open(encoding="utf-8", newline="") as f:
-                reader = csv.DictReader(f)
-                if reader.fieldnames == list(precip.CSV_COLUMNS):
-                    found.update({_hr(r["end_utc"]): r for r in reader if r["row_sha256"] == precip._row_check(key, r)})
-        by_source[source] = {e: _obs(found[e], source) for e in ends if e in found and found[e]["status"] == "ok" and found[e]["mm"] != ""}
-    rows = {e: next((by_source[s][e] for s in sources if e in by_source[s]), None) for e in ends}
-    inputs = {"fingerprint": key, "sources": list(sources), "coverage_sha256": file_sha256(report_path), "months": months}
-    return Series({e: r and r["mm"] for e, r in rows.items()}, rows, by_source, (start, stop), buffer, inputs)
-
-
 def _select(cfg, args):
     s, rain = screen(cfg), _rain(cfg)
-    series = load_series(cfg)
-    study, buffer, inputs = series.study, series.buffer, series.inputs
-    total = len(series.mm)
-    unknown = sum(v is None for v in series.mm.values())
+    catalogue = precip.load_merged_series(cfg, buffer_hours=s.dry_hours, include_details=True)
+    rows_by_hour = {_hr(row["end_utc"]): row for row in catalogue.rows}
+    hourly_mm = {hour: row["mm"] for hour, row in rows_by_hour.items()}
+    total = len(hourly_mm)
+    unknown = sum(v is None for v in hourly_mm.values())
     limit = float(rain.get("max_unknown_fraction", 0.02))
     if unknown / total > limit:
         raise StageError(
             f"{unknown} of {total} hourly precipitation values are unknown ({unknown / total:.1%} > {limit:.1%}): "
             "treat this as a data outage, retry sr_precip --resume instead of selecting"
         )
-    found = scan(series.mm, s.dry_hours, s.wet_mm, s.max_storm_h, study)
+    found = scan(hourly_mm, s.dry_hours, s.wet_mm, s.max_storm_h, catalogue.study)
     ranked = select(found.windows, cfg)
     for c in ranked:
-        ends = _window_hours(c)
-        c["sources"] = [series.rows[h]["source"] for h in ends]
-        c["observations"] = {src: [rows.get(h) for h in ends] for src, rows in series.by_source.items()}
+        observations = [rows_by_hour[h] for h in _window_hours(c)]
+        c["sources"] = [row["source"] for row in observations]
+        c["observations"] = {src: [row["observations"][src] for row in observations] for src in catalogue.inputs["sources"]}
     sensitivity = [
         {
             "wet_mm_h": wet, "dry_hours": dry,
-            "eligible": len(scan(series.mm, dry, wet, s.max_storm_h, study).windows),
+            "eligible": len(scan(hourly_mm, dry, wet, s.max_storm_h, catalogue.study).windows),
         }
         for wet in (s.wet_mm / 2, s.wet_mm, s.wet_mm * 2) for dry in (s.dry_hours - 1, s.dry_hours, s.dry_hours + 1)
     ]
     selected = {
         "version": 1,
         "screening": {"dry_hours": s.dry_hours, "wet_mm_h": s.wet_mm, "heavy_mm_h": s.heavy_mm_h, "extreme_mm_h": s.extreme_mm_h, "max_storm_h": s.max_storm_h},
-        "study": {"start_utc": _stamp(study[0]), "end_utc": _stamp(study[1]), "buffer_hours": buffer},
-        "inputs": inputs,
+        "study": {"start_utc": _stamp(catalogue.study[0]), "end_utc": _stamp(catalogue.study[1]), "buffer_hours": catalogue.buffer_hours},
+        "inputs": catalogue.inputs,
         "counts": {
             "expected_hours": total, "unknown_hours": unknown, "storms": len(found.windows) + len(found.rejected),
             "eligible": len(ranked), "rejected": dict(Counter(r for x in found.rejected for r in x["reasons"])),

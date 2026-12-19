@@ -475,6 +475,9 @@ def build_stage4(dataset, gaps=(), source="stage4", vals=None, only=None):
     first, last = start - buf * H + H, stop + buf * H
     folder = dataset / "sr" / "rain" / source
     folder.mkdir(parents=True)
+    (dataset / "wob_regions.gpkg").touch()
+    cfg = load_config(dataset / "sr" / "config.yaml")
+    key = precip._source_fingerprint(cfg, source)
     rows, end = {}, first
     while end <= last:
         r = row(end, vals.get(end, 0.0))
@@ -485,12 +488,12 @@ def build_stage4(dataset, gaps=(), source="stage4", vals=None, only=None):
         end += H
     months = {}
     for month, rs in rows.items():
-        precip._publish_month(folder / f"{month}.csv", rs, "k")
+        precip._publish_month(folder / f"{month}.csv", rs, key)
         months[month] = {"counts": {}, "gaps": {}}
-    (dataset / "sr" / "rain" / "coverage.json").write_text(json.dumps({
-        "fingerprint": "k", "requested_start_utc": stamp(start), "requested_end_utc": stamp(stop),
+    precip._write_report(folder.parent / "coverage.json", source, {
+        "fingerprint": key, "requested_start_utc": stamp(start), "requested_end_utc": stamp(stop),
         "buffer_hours": buf, "months": months,
-    }), encoding="utf-8")
+    })
 
 
 @pytest.fixture
@@ -564,16 +567,20 @@ def test_merged_series_prefers_mrms_and_fills_gaps_with_stage4(dataset, make_con
 
     monkeypatch.setattr(precip, "load_roi", lambda path, layer: box(0, 0, 1, 1))
     monkeypatch.setattr(precip, "read_hour", fake_read)
-    series = ev.load_series(load_config(cfg))
-    hit = T0 + (3 * 24 + 19) * H
-    assert series.rows[hit]["source"] == "mrms" and series.mm[hit] == 30.0 and series.by_source["stage4"][hit]["mm"] == 24.0
-    assert series.rows[gap]["source"] == "stage4" and series.mm[gap] == 12.0
-    assert run(cfg, "select") == 0 and run(cfg, "resolve") == 0
+    assert run(cfg, "select") == 0
+    selected = json.loads((rain_dir(dataset) / "selected.json").read_text(encoding="utf-8"))
+    first, second = selected["ranked"][:2]
+    assert first["sources"] == ["mrms", "mrms"] and first["hourly_mm"] == [30.0, 11.0]
+    assert second["sources"] == ["stage4", "mrms", "mrms"] and second["hourly_mm"] == [12.0, 7.0, 3.0]
+    assert first["observations"]["stage4"][0]["mm"] == 24.0
+    assert run(cfg, "resolve") == 0 and run(cfg, "publish") == 0
     outcomes = {o["storm_id"]: o for o in json.loads((dataset / "sr" / "rain" / "resolved" / "resolved.json").read_text(encoding="utf-8"))["outcomes"]}
     first, second = outcomes["storm_20260304T1800Z"], outcomes["storm_20260309T2300Z"]
     assert first["source"] == "mrms" and first["hourly_mm"] == [30.0, 11.0] and first["stage4_rows"] == []
     assert second["source"] == "stage4" and second["hourly_mm"] == [12.0, 6.0, 2.0] and "HTTP 404" in second["fallback_reason"]
     assert [src for src, end in live if end == precip._utc_hour("2026-03-04T19:00:00Z")] == []
+    prov = json.loads((rain_dir(dataset) / "provenance" / "obs_20260309T2300Z.json").read_text(encoding="utf-8"))
+    assert prov["selection"]["catalogue_sources"] == ["stage4", "mrms", "mrms"]
 
 
 def test_select_refuses_a_broad_stage4_outage(dataset, make_config, capsys):
