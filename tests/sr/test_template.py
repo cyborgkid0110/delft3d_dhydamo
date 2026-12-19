@@ -763,3 +763,47 @@ def test_cli_pulse_accepts_map_face_xy_that_are_not_sample_positions(dataset, ma
     assert st.main(["--config", str(cfg_path), "pulse"]) == 0
     res = json.loads((dataset / "sr" / "checks" / "pulse" / "result.json").read_text(encoding="utf-8"))
     assert res["ok"] is True and res["rel_error"] < 1e-9
+
+
+def _mesh_pair(tmp_path, *, rotate=False, shuffle=False):
+    """Published net and a map of the same polygons with renumbered nodes, optionally rotated/shuffled faces."""
+    polys = [*_triangles(5), [(930300.0, 4225000.0), (930310.0, 4225000.0), (930310.0, 4225010.0), (930300.0, 4225010.0)]]
+    net = tmp_path / "net.nc"
+    _write_polygon_map(net, polys)
+    mapped = [list(p) for p in polys]
+    if rotate:
+        mapped = [p[1:] + p[:1] for p in mapped]
+    order = np.random.default_rng(5).permutation(len(polys)) if shuffle else np.arange(len(polys))
+    mapped = [mapped[i] for i in order]
+    mp = tmp_path / "map.nc"
+    n_nodes = len({v for p in polys for v in p})
+    _write_polygon_map(mp, mapped, node_order=np.random.default_rng(6).permutation(n_nodes))
+    return net, mp, order, polys
+
+
+@pytest.mark.parametrize("rotate,shuffle", [(False, False), (True, False), (False, True), (True, True)])
+def test_map_faces_must_equal_published_mesh_faces(tmp_path, rotate, shuffle):
+    net, mp, order, polys = _mesh_pair(tmp_path, rotate=rotate, shuffle=shuffle)
+    to_net = st.match_map_faces_to_mesh(mp, net)
+    assert to_net.tolist() == order.tolist()
+    area = st.polygon_areas(st._face_polygons(net)[0], st._face_polygons(net)[1])
+    assert area[:5].tolist() == [450.0] * 5 and area[5] == 100.0
+
+
+@pytest.mark.parametrize("defect", ["shrunk", "one_vertex_moved", "face_dropped", "face_swapped_for_other"])
+def test_map_faces_differing_from_published_mesh_are_rejected(tmp_path, defect):
+    net, _, _, polys = _mesh_pair(tmp_path)
+    mapped = [list(p) for p in polys]
+    if defect == "shrunk":
+        c = np.mean([v for p in mapped for v in p], axis=0)
+        mapped = [[tuple(c + 0.9 * (np.array(v) - c)) for v in p] for p in mapped]
+    elif defect == "one_vertex_moved":
+        mapped[1][2] = (mapped[1][2][0], mapped[1][2][1] + 1.0)
+    elif defect == "face_dropped":
+        mapped = mapped[:-1]
+    else:
+        mapped[2] = [(x + 5.0, y) for x, y in mapped[2]]
+    mp = tmp_path / "bad_map.nc"
+    _write_polygon_map(mp, mapped)
+    with pytest.raises(sc.StageError, match="published mesh"):
+        st.match_map_faces_to_mesh(mp, net)

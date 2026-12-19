@@ -32,6 +32,7 @@ PULSE_RAIN_MM = 1.0
 PULSE_SECONDS = 900.0
 PULSE_PREWET_M = 0.05
 PULSE_TOL = 0.05
+PULSE_GEOMETRY_TOL_M = 1e-3  # map face vertices must equal the published mesh to a millimetre
 PULSE_DEPTH_TOL_M = 1e-6  # control and active start from the same stored depth to this absolute tolerance
 PULSE_CLOCK_TOL_S = 1e-6
 PULSE_REF_DATE = "2026-01-01 00:00:00"  # MDU refDate 20260101; map times are decoded against it
@@ -553,7 +554,7 @@ def check_pulse_clocks(times_control, times_active, seconds, tol=PULSE_CLOCK_TOL
 
 
 def _face_polygons(map_path):
-    """Return (faces, max_nodes, 2) polygon vertices of a map or net file; short faces repeat their first vertex."""
+    """Return ((faces, max_nodes, 2) vertices, (faces, max_nodes) valid mask); short faces repeat their first vertex."""
     with netCDF4.Dataset(map_path) as ds:
         try:
             nx, ny = (np.asarray(ds[v][:], dtype=float) for v in ("mesh2d_node_x", "mesh2d_node_y"))
@@ -565,8 +566,9 @@ def _face_polygons(map_path):
     idx = np.where(idx >= 0, idx - start, -1)
     if idx.ndim != 2 or (idx >= len(nx)).any() or (idx[:, 0] < 0).any():
         raise sc.StageError(f"{map_path}: mesh2d_face_nodes does not match the nodes")
-    idx = np.where(idx < 0, idx[:, :1], idx)
-    return np.stack([nx[idx], ny[idx]], axis=-1)
+    valid = idx >= 0
+    idx = np.where(valid, idx, idx[:, :1])
+    return np.stack([nx[idx], ny[idx]], axis=-1), valid
 
 
 def _inside(poly, pts):
@@ -588,7 +590,7 @@ def match_samples_to_faces(map_path, sample_xy, *, neighbours=16):
     one, otherwise the sample file and the map describe different meshes.
     """
     sample_xy = np.asarray(sample_xy, dtype=float)
-    poly = _face_polygons(map_path)
+    poly, _ = _face_polygons(map_path)
     n_faces, n_samples = len(poly), len(sample_xy)
     if n_faces != n_samples:
         raise sc.StageError(f"{map_path}: {n_faces} faces and {n_samples} samples do not match")
@@ -615,21 +617,67 @@ def match_samples_to_faces(map_path, sample_xy, *, neighbours=16):
     return sample_of
 
 
-def _read_pulse_map(map_path, infilt_xyz):
+def polygon_areas(poly, valid):
+    """Shoelace area (m2) of each polygon from _face_polygons."""
+    x, y = poly[..., 0], poly[..., 1]
+    return 0.5 * np.abs((x * np.roll(y, -1, axis=1) - np.roll(x, -1, axis=1) * y).sum(axis=1))
+
+
+def _vertex_mean(poly, valid):
+    w = valid[..., None]
+    return (poly * w).sum(axis=1) / valid.sum(axis=1)[:, None]
+
+
+def _faces_differ(poly_a, valid_a, poly_b, valid_b, tol, chunk=50_000):
+    """Count faces whose vertex sets differ by more than tol; vertex order and start vertex are irrelevant."""
+    bad = 0
+    for lo in range(0, len(poly_a), chunk):
+        a, va = poly_a[lo : lo + chunk], valid_a[lo : lo + chunk]
+        b, vb = poly_b[lo : lo + chunk], valid_b[lo : lo + chunk]
+        dist = np.linalg.norm(a[:, :, None, :] - b[:, None, :, :], axis=-1)
+        dist = np.where(va[:, :, None] & vb[:, None, :], dist, np.inf)
+        a_ok = np.where(va, dist.min(axis=2) <= tol, True).all(axis=1)
+        b_ok = np.where(vb, dist.min(axis=1) <= tol, True).all(axis=1)
+        bad += int(np.sum(~(a_ok & b_ok)))
+    return bad
+
+
+def match_map_faces_to_mesh(map_path, net_path, *, tol=PULSE_GEOMETRY_TOL_M):
+    """Index of the published-mesh face for each map face, requiring identical face polygons.
+
+    Map nodes are renumbered by the engine, so faces are compared by their vertex coordinates. A map whose faces
+    differ in count, position or shape from the published mesh the samples were written for is rejected.
+    """
+    poly_m, valid_m = _face_polygons(map_path)
+    poly_n, valid_n = _face_polygons(net_path)
+    if len(poly_m) != len(poly_n):
+        raise sc.StageError(f"{map_path}: {len(poly_m)} faces differ from the {len(poly_n)} of the published mesh {net_path}")
+    to_net = KDTree(_vertex_mean(poly_n, valid_n)).query(_vertex_mean(poly_m, valid_m))[1]
+    if not np.all(np.bincount(to_net, minlength=len(poly_n)) == 1):
+        raise sc.StageError(f"{map_path}: faces do not map one to one onto the published mesh {net_path}")
+    bad = _faces_differ(poly_m, valid_m, poly_n[to_net], valid_n[to_net], tol)
+    if bad:
+        raise sc.StageError(f"{map_path}: {bad} face polygon(s) differ from the published mesh {net_path} by more than {tol:g} m")
+    return to_net
+
+
+def _read_pulse_map(map_path, net_path, infilt_xyz):
+    """Read a pulse map in published-mesh face order, with areas and capacities from the verified mesh."""
+    to_net = match_map_faces_to_mesh(map_path, net_path)
     with netCDF4.Dataset(map_path) as ds:
-        fx = np.asarray(ds["mesh2d_face_x"][:], dtype=float)
-        fy = np.asarray(ds["mesh2d_face_y"][:], dtype=float)
         times = _time_seconds(ds["time"], map_path)
         wd = np.ma.filled(np.ma.asarray(ds["mesh2d_waterdepth"][:]), np.nan).astype(float)
-        if wd.ndim != 2 or wd.shape[0] != len(times):
-            raise sc.StageError(f"{map_path}: mesh2d_waterdepth shape {wd.shape} does not match {len(times)} time steps")
-        if "mesh2d_flowelem_ba" in ds.variables:
-            area = np.asarray(ds["mesh2d_flowelem_ba"][:], dtype=float)
-        else:
-            area = lf.read_face_areas(map_path, len(fx))
+    if wd.ndim != 2 or wd.shape[0] != len(times):
+        raise sc.StageError(f"{map_path}: mesh2d_waterdepth shape {wd.shape} does not match {len(times)} time steps")
+    in_net_order = np.empty_like(wd)
+    in_net_order[:, to_net] = wd
+    poly, valid = _face_polygons(net_path)
     sample = np.loadtxt(infilt_xyz, ndmin=2)
-    cap_mm_h = sample[match_samples_to_faces(map_path, sample[:, :2]), 2] / lf.MM_H_TO_MM_DAY
-    return {"xy": np.column_stack([fx, fy]), "area": area, "cap_mm_h": cap_mm_h, "times": times, "first": wd[0], "last": wd[-1]}
+    cap_mm_h = sample[match_samples_to_faces(net_path, sample[:, :2]), 2] / lf.MM_H_TO_MM_DAY
+    return {
+        "area": polygon_areas(poly, valid), "cap_mm_h": cap_mm_h, "times": times,
+        "first": in_net_order[0], "last": in_net_order[-1],
+    }
 
 
 def run_pulse(cfg, *, rain_mm=PULSE_RAIN_MM, seconds=PULSE_SECONDS, prewet_m=PULSE_PREWET_M, tol=PULSE_TOL):
@@ -677,10 +725,8 @@ def run_pulse(cfg, *, rain_mm=PULSE_RAIN_MM, seconds=PULSE_SECONDS, prewet_m=PUL
                 return result
         ctrl_vars = validate_map_variables(ctrl_map, require_domain=False)
         act_vars = validate_map_variables(act_map, require_domain=False)
-        ctrl = _read_pulse_map(ctrl_map, act_dir / "dflowfm" / "infiltration.xyz")
-        act = _read_pulse_map(act_map, act_dir / "dflowfm" / "infiltration.xyz")
-        if ctrl["xy"].shape != act["xy"].shape or not np.allclose(ctrl["xy"], act["xy"], rtol=0, atol=1e-3):
-            raise sc.StageError("control and active pulse maps have mismatched face coordinates")
+        ctrl = _read_pulse_map(ctrl_map, net_src, act_dir / "dflowfm" / "infiltration.xyz")
+        act = _read_pulse_map(act_map, net_src, act_dir / "dflowfm" / "infiltration.xyz")
 
         clock_errors = check_pulse_clocks(ctrl["times"], act["times"], seconds)
         if clock_errors:
