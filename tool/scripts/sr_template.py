@@ -552,6 +552,69 @@ def check_pulse_clocks(times_control, times_active, seconds, tol=PULSE_CLOCK_TOL
     return errors
 
 
+def _face_polygons(map_path):
+    """Return (faces, max_nodes, 2) polygon vertices of a map or net file; short faces repeat their first vertex."""
+    with netCDF4.Dataset(map_path) as ds:
+        try:
+            nx, ny = (np.asarray(ds[v][:], dtype=float) for v in ("mesh2d_node_x", "mesh2d_node_y"))
+            var = ds["mesh2d_face_nodes"]
+            start = int(getattr(var, "start_index", 0))
+            idx = np.ma.filled(np.ma.asarray(var[:]).astype("int64"), -1)
+        except IndexError as exc:
+            raise sc.StageError(f"{map_path} lacks mesh2d_node_x/y or mesh2d_face_nodes") from exc
+    idx = np.where(idx >= 0, idx - start, -1)
+    if idx.ndim != 2 or (idx >= len(nx)).any() or (idx[:, 0] < 0).any():
+        raise sc.StageError(f"{map_path}: mesh2d_face_nodes does not match the nodes")
+    idx = np.where(idx < 0, idx[:, :1], idx)
+    return np.stack([nx[idx], ny[idx]], axis=-1)
+
+
+def _inside(poly, pts):
+    """Even-odd test of pts (n,2) against poly (n,m,2); the repeated closing vertices add no crossings."""
+    x, y = poly[..., 0], poly[..., 1]
+    x2, y2 = np.roll(x, -1, axis=1), np.roll(y, -1, axis=1)
+    px, py = pts[:, :1], pts[:, 1:]
+    straddle = (y > py) != (y2 > py)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        cross_x = x + (py - y) * (x2 - x) / (y2 - y)
+    return (np.sum(straddle & (px < cross_x), axis=1) % 2) == 1
+
+
+def match_samples_to_faces(map_path, sample_xy, *, neighbours=16):
+    """Index of the sample lying inside each map face polygon.
+
+    D-Flow FM writes mesh2d_face_x/y at flow-node positions (circumcentres for triangles), which are not where
+    the field samples sit, so samples are placed by containment in the face polygons. The match must be one to
+    one, otherwise the sample file and the map describe different meshes.
+    """
+    sample_xy = np.asarray(sample_xy, dtype=float)
+    poly = _face_polygons(map_path)
+    n_faces, n_samples = len(poly), len(sample_xy)
+    if n_faces != n_samples:
+        raise sc.StageError(f"{map_path}: {n_faces} faces and {n_samples} samples do not match")
+    near = KDTree(poly.mean(axis=1)).query(sample_xy, k=min(neighbours, n_faces))[1].reshape(n_samples, -1)
+    candidates = np.column_stack([np.arange(n_samples), near])  # same-position face first, then spatial neighbours
+    face_of = np.full(n_samples, -1, dtype=np.int64)
+    for col in range(candidates.shape[1]):
+        todo = np.flatnonzero(face_of < 0)
+        if not len(todo):
+            break
+        cand = candidates[todo, col]
+        hit = _inside(poly[cand], sample_xy[todo])
+        face_of[todo[hit]] = cand[hit]
+    outside = int(np.sum(face_of < 0))
+    taken = np.bincount(face_of[face_of >= 0], minlength=n_faces)
+    not_one = int(np.sum(taken != 1))
+    if outside or not_one:
+        raise sc.StageError(
+            f"{map_path}: samples and faces do not match ({outside} sample(s) inside no face, "
+            f"{not_one} face(s) holding no sample or several)"
+        )
+    sample_of = np.empty(n_faces, dtype=np.int64)
+    sample_of[face_of] = np.arange(n_samples)
+    return sample_of
+
+
 def _read_pulse_map(map_path, infilt_xyz):
     with netCDF4.Dataset(map_path) as ds:
         fx = np.asarray(ds["mesh2d_face_x"][:], dtype=float)
@@ -565,10 +628,7 @@ def _read_pulse_map(map_path, infilt_xyz):
         else:
             area = lf.read_face_areas(map_path, len(fx))
     sample = np.loadtxt(infilt_xyz, ndmin=2)
-    dist, idx = KDTree(sample[:, :2]).query(np.column_stack([fx, fy]))
-    if len(dist) != len(fx) or float(np.max(dist)) > 1e-2:
-        raise sc.StageError(f"{map_path}: face coordinates do not align with {infilt_xyz} (max dist {np.max(dist):.3g} m)")
-    cap_mm_h = sample[idx, 2] / lf.MM_H_TO_MM_DAY
+    cap_mm_h = sample[match_samples_to_faces(map_path, sample[:, :2]), 2] / lf.MM_H_TO_MM_DAY
     return {"xy": np.column_stack([fx, fy]), "area": area, "cap_mm_h": cap_mm_h, "times": times, "first": wd[0], "last": wd[-1]}
 
 

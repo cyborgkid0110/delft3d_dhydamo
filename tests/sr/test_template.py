@@ -70,7 +70,7 @@ def _write_mini_net(path, *, faces=4, z_vals=None, with_1d=True, with_links=True
             ct[:] = [3, 5]
 
 
-def _write_mini_map_nc(path, *, faces=4, depths_t0=None, depths_t1=None, extra_2d_var=None, include_depth=True, include_domain=True, times=(0.0, 900.0)):
+def _write_mini_map_nc(path, *, faces=4, depths_t0=None, depths_t1=None, extra_2d_var=None, include_depth=True, include_domain=True, times=(0.0, 900.0), face_xy_offset=0.0):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with netCDF4.Dataset(path, "w") as ds:
@@ -99,8 +99,8 @@ def _write_mini_map_nc(path, *, faces=4, depths_t0=None, depths_t1=None, extra_2
             face_nodes.append([base, base + 1, base + 2, base + 3])
         nx[:] = node_x
         ny[:] = node_y
-        fx[:] = face_x
-        fy[:] = face_y
+        fx[:] = np.asarray(face_x) + face_xy_offset  # FM writes flow-node (circumcentre) positions, not centroids
+        fy[:] = np.asarray(face_y) - face_xy_offset
         ba[:] = np.full(faces, 100.0)
         fn[:] = np.asarray(face_nodes, dtype=np.int32)
         if include_domain:
@@ -682,3 +682,84 @@ def test_cli_pulse_rejects_unpaired_control_with_reason(dataset, make_config, mo
     assert res["ok"] is False and res["error"]
     expected = "same_initial_storage" if defect == "control_deeper_start" else "timestamps" if defect == "control_stops_early" else "planned"
     assert expected in res["error"]
+
+
+def _write_polygon_map(path, polygons, node_order=None, face_xy_offset=17.0):
+    """Map-like file: given polygons, shuffled node numbering, FM-style fill and face_x/y away from the centroids."""
+    verts = [v for poly in polygons for v in poly]
+    node_of = {}
+    for v in verts:
+        node_of.setdefault(tuple(v), len(node_of))
+    nodes = np.array(list(node_of), dtype=float)
+    perm = np.arange(len(nodes)) if node_order is None else np.asarray(node_order)
+    nodes_out = np.empty_like(nodes)
+    nodes_out[perm] = nodes
+    width = max(len(p) for p in polygons)
+    fn = np.full((len(polygons), width), -999, dtype=np.int32)
+    for i, poly in enumerate(polygons):
+        for j, v in enumerate(poly):
+            fn[i, j] = perm[node_of[tuple(v)]] + 1
+    cent = np.array([np.mean(p, axis=0) for p in polygons])
+    with netCDF4.Dataset(path, "w") as ds:
+        ds.createDimension("mesh2d_nNodes", len(nodes))
+        ds.createDimension("mesh2d_nFaces", len(polygons))
+        ds.createDimension("mesh2d_nMax_face_nodes", width)
+        for name, vals, dim in (("mesh2d_node_x", nodes_out[:, 0], "mesh2d_nNodes"), ("mesh2d_node_y", nodes_out[:, 1], "mesh2d_nNodes"),
+                                ("mesh2d_face_x", cent[:, 0] + face_xy_offset, "mesh2d_nFaces"), ("mesh2d_face_y", cent[:, 1] - face_xy_offset, "mesh2d_nFaces")):
+            ds.createVariable(name, "f8", (dim,))[:] = vals
+        var = ds.createVariable("mesh2d_face_nodes", "i4", ("mesh2d_nFaces", "mesh2d_nMax_face_nodes"), fill_value=-999)
+        var.start_index = 1
+        var[:] = np.ma.masked_equal(fn, -999)
+    return cent
+
+
+def _triangles(n):
+    """Strip of n right triangles with 30 m legs; their circumcentres sit on the hypotenuse, centroids inside."""
+    tris = []
+    for i in range(n):
+        x0 = 930000.0 + 40.0 * i
+        tris.append([(x0, 4225000.0), (x0 + 30.0, 4225000.0), (x0, 4225030.0)])
+    return tris
+
+
+def test_match_samples_finds_faces_by_containment_not_by_face_xy(tmp_path):
+    polys = [*_triangles(5), [(930300.0, 4225000.0), (930310.0, 4225000.0), (930310.0, 4225010.0), (930300.0, 4225010.0)]]
+    path = tmp_path / "map.nc"
+    cent = _write_polygon_map(path, polys, node_order=np.random.default_rng(1).permutation(len({v for p in polys for v in p})))
+    order = np.random.default_rng(2).permutation(len(polys))
+    matched = st.match_samples_to_faces(path, cent[order])
+    assert order[matched].tolist() == list(range(len(polys)))
+
+
+@pytest.mark.parametrize("defect", ["sample_outside", "two_in_one_face", "missing_face_sample", "extra_sample"])
+def test_match_samples_fails_when_meshes_differ(tmp_path, defect):
+    polys = _triangles(4)
+    path = tmp_path / "map.nc"
+    cent = _write_polygon_map(path, polys)
+    samples = cent.copy()
+    if defect == "sample_outside":
+        samples[2] += 200.0
+    elif defect == "two_in_one_face":
+        samples[3] = cent[1]
+    elif defect == "missing_face_sample":
+        samples = samples[:3]
+    else:
+        samples = np.vstack([samples, cent[0] + 1.0])
+    with pytest.raises(sc.StageError, match="do not match"):
+        st.match_samples_to_faces(path, samples)
+
+
+def test_cli_pulse_accepts_map_face_xy_that_are_not_sample_positions(dataset, make_config, monkeypatch):
+    cfg_path = _setup_dataset_for_cli(dataset, make_config, faces=4)
+
+    def fake_run_container(argv, *, name, log_path=None, evidence_path=None, runner=None):
+        model_dir = next(Path(a[: -len(":/model:rw")]) for a in argv if a.endswith(":/model:rw"))
+        d1 = np.full(4, 0.051) - (0.00025 if name.endswith("active") else 0.0)
+        _write_mini_map_nc(model_dir / "dflowfm" / "output" / "DFM_map.nc", faces=4, depths_t1=d1,
+                           include_domain=False, face_xy_offset=2.5)
+        return {"returncode": 0, "name": name}
+
+    monkeypatch.setattr(st.sr_engine, "run_container", fake_run_container)
+    assert st.main(["--config", str(cfg_path), "pulse"]) == 0
+    res = json.loads((dataset / "sr" / "checks" / "pulse" / "result.json").read_text(encoding="utf-8"))
+    assert res["ok"] is True and res["rel_error"] < 1e-9
