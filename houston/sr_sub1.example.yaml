@@ -52,7 +52,8 @@ rain:
   wet_mm_h: 0.1                      # proposed screening values, not official thresholds
   heavy_mm_h: 10
   extreme_mm_h: 25
-  split_counts: {train: 30, val: 12, test: 8}
+  min_class: heavy                   # Keep heavy and extreme observed storms.
+  split_counts: {train: 24, val: 9, test: 6}
   synthetic:
     enabled: true                    # Atlas 14 blocks only on a shortfall of real storms
     durations_h: [1, 2, 3]

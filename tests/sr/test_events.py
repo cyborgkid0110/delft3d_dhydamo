@@ -11,7 +11,7 @@ from shapely.geometry import box
 
 from tool.scripts import sr_events as ev
 from tool.scripts import sr_precip as precip
-from tool.scripts.sr_common import StageError, load_config
+from tool.scripts.sr_common import ConfigError, StageError, load_config
 
 H = timedelta(hours=1)
 T0 = datetime(2026, 3, 1, tzinfo=UTC)
@@ -550,6 +550,105 @@ def test_select_writes_ranked_candidates_with_audit_reasons(pipeline, dataset):
     assert first["observations"]["stage4"][0]["sha256"] == "cd" and first["observations"]["mrms"] == [None, None]
     assert first["sources"] == ["stage4", "stage4"] and sel["sensitivity"]
     assert not (rain_dir(dataset) / "resolved").exists()
+    assert sel["screening"]["min_class"] == "moderate"
+
+
+@pytest.mark.parametrize("min_class, expected", [("heavy", ["heavy", "extreme"]), ("extreme", ["extreme"])])
+def test_min_class_ranks_qualified_storms_and_audits_exclusions(dataset, make_config, min_class, expected):
+    cfg = make_config(CONFIG.replace("rain:\n", f"rain:\n  min_class: {min_class}\n"))
+    build_stage4(dataset, vals=storm_values({24: [9.0] * 3, 48: [10.0] * 3, 72: [25.0]}))
+    assert run(cfg, "select") == 0
+    rain = rain_dir(dataset)
+    selected = json.loads((rain / "selected.json").read_text(encoding="utf-8"))
+    assert selected["screening"]["min_class"] == min_class
+    assert [c["intensity_class"] for c in selected["ranked"]] == expected
+    assert [c["rank"] for c in selected["ranked"]] == list(range(1, len(expected) + 1))
+    assert selected["counts"]["rejected"] == {"below_min_class": 3 - len(expected)}
+    with (rain / "candidates.csv").open(newline="", encoding="utf-8") as f:
+        excluded = [r for r in csv.DictReader(f) if r["eligible"] == "false"]
+    assert sorted(r["intensity_class"] for r in excluded) == sorted({"moderate", "heavy", "extreme"} - set(expected))
+    assert all(r["reasons"] == "below_min_class" and not r["rank"] for r in excluded)
+
+
+@pytest.mark.parametrize("invalid", ["light", None, ["heavy"]])
+def test_select_rejects_invalid_min_class(invalid):
+    with pytest.raises(ConfigError, match=r"rain\.min_class"):
+        ev.select([], {"rain": {"min_class": invalid}})
+
+
+def test_publish_all_atlas_designs_after_21_observed(dataset, make_config, monkeypatch):
+    counts = {"train": 24, "val": 9, "test": 6}
+    cfg = make_config(CONFIG.replace("rain:\n", "rain:\n  min_class: heavy\n").replace(
+        "{train: 3, val: 1, test: 1}", "{train: 24, val: 9, test: 6}",
+    ))
+    storms = {24 * day: [25.0 if day <= 5 else 10.0] for day in range(1, 22)}
+    vals = storm_values({**storms, 22 * 24: [9.0] * 3})
+    build_stage4(dataset, vals=vals)
+    monkeypatch.setattr(precip, "load_roi", lambda path, layer: box(0, 0, 1, 1))
+
+    def fake_read(source, end_utc, cfg, polygon, weights):
+        end = precip._utc_hour(end_utc)
+        assert end <= T0 + 21 * 24 * H + H
+        return row(end, vals[end])
+
+    monkeypatch.setattr(precip, "read_hour", fake_read)
+    rain = rain_dir(dataset)
+    atlas_csv(rain / "atlas14.csv")
+    build_all(cfg)
+    doc = yaml.safe_load((rain / "events.yaml").read_text(encoding="utf-8"))
+    assert len(doc["events"]) == 39 and doc["split_counts"] == counts
+    observed = [e for e in doc["events"] if not e["synthetic"]]
+    assert len(observed) == 21 and all(e["source"] == "mrms" for e in observed)
+    designs = [e for e in doc["events"] if e["synthetic"]]
+    assert {(e["duration_s"] // 3600, e["return_period_y"]) for e in designs} == {
+        (d, rp) for d in (1, 2, 3) for rp in RPS
+    }
+    report = json.loads((rain / "catalogue_report.json").read_text(encoding="utf-8"))
+    assert report["shortfall"]["missing"] == 0
+
+
+def test_resolve_rejects_downgraded_fallback_and_continues(pipeline, dataset, monkeypatch):
+    pipeline.write_text(CONFIG.replace("rain:\n", "rain:\n  min_class: heavy\n").replace(
+        "{train: 3, val: 1, test: 1}", "{train: 1, val: 0, test: 0}",
+    ), encoding="utf-8")
+    assert run(pipeline, "select") == 0
+    first, second = json.loads((rain_dir(dataset) / "selected.json").read_text(encoding="utf-8"))["ranked"][:2]
+    resolve_window = ev.resolve_window
+
+    def resolve(candidate, read, wet_mm):
+        if candidate["rank"] == first["rank"]:
+            def read_with_downgrade(source, end):
+                original = read(source, end)
+                if source == "stage4":
+                    return {**original, "mm": 8.0}
+                return {**original, "mm": None, "status": "unavailable", "error": "HTTP 404"}
+            return resolve_window(candidate, read_with_downgrade, wet_mm)
+        return resolve_window(candidate, read, wet_mm)
+
+    monkeypatch.setattr(ev, "resolve_window", resolve)
+    for cmd in ("resolve", "publish", "verify"):
+        assert run(pipeline, cmd) == 0
+    rain = rain_dir(dataset)
+    resolved = json.loads((rain / "resolved" / "resolved.json").read_text(encoding="utf-8"))
+    rejected, accepted = resolved["outcomes"]
+    assert rejected["outcome"] == "rejected" and rejected["reason"] == "below_min_class_after_resolve"
+    assert accepted["storm_id"] == second["storm_id"] and resolved["accepted"] == 1
+    published = yaml.safe_load((rain / "events.yaml").read_text(encoding="utf-8"))
+    assert [e["storm_id"] for e in published["events"]] == [second["storm_id"]]
+
+
+@pytest.mark.parametrize("change", ["min_class: heavy", "heavy_mm_h: 11", "extreme_mm_h: 26",
+                                    "wet_mm_h: 0.2", "dry_hours: 5", "max_storm_h: 2"])
+def test_resolve_and_publish_reject_stale_screening(pipeline, capsys, change):
+    for cmd in ("select", "resolve"):
+        assert run(pipeline, cmd) == 0
+    name = change.split(":")[0]
+    updated = re.sub(rf"^  {name}: .*\n", "", CONFIG, flags=re.MULTILINE)
+    pipeline.write_text(updated.replace("rain:\n", f"rain:\n  {change}\n"), encoding="utf-8")
+    capsys.readouterr()
+    for cmd in ("resolve", "publish"):
+        assert run(pipeline, cmd) == 1
+        assert "rerun sr_events select" in capsys.readouterr().err
 
 
 def test_merged_series_prefers_mrms_and_fills_gaps_with_stage4(dataset, make_config, monkeypatch):

@@ -29,7 +29,7 @@ DEFAULT_QUOTAS = {"train": 30, "val": 12, "test": 8}
 MM_DIGITS = 6
 BC_TOLERANCE_MM = 1e-6
 SYNTHETIC_EPOCH = "2000-01-01T12:00:00Z"
-PFDS_URL = "https://hdsc.nws.noaa.gov/cgi-bin/hdsc/new/fe_text_mean.csv?lat={lat}&lon={lon}&data=depth&units=metric&series=pds"
+PFDS_URL = "https://hdsc.nws.noaa.gov/cgi-bin/new/fe_text_mean.csv?lat={lat}&lon={lon}&data=depth&units=metric&series=pds"
 PFDS_UNITS = {"millimeters": 1.0, "inches": 25.4}
 PFDS_POINT_TOLERANCE_DEG = 0.05
 CANDIDATE_COLUMNS = (
@@ -53,6 +53,7 @@ class Screen:
     heavy_mm_h: float
     extreme_mm_h: float
     max_storm_h: int
+    min_class: str
 
 
 def _rain(cfg):
@@ -61,10 +62,13 @@ def _rain(cfg):
 
 def screen(cfg):
     rain = _rain(cfg)
+    min_class = rain.get("min_class", "moderate")
+    if min_class not in CLASS_ORDER:
+        raise ConfigError("rain.min_class must be moderate, heavy, or extreme")
     try:
         return Screen(
             int(rain.get("dry_hours", 6)), float(rain.get("wet_mm_h", 0.1)), float(rain.get("heavy_mm_h", 10)),
-            float(rain.get("extreme_mm_h", 25)), int(rain.get("max_storm_h", 3)),
+            float(rain.get("extreme_mm_h", 25)), int(rain.get("max_storm_h", 3)), min_class,
         )
     except (TypeError, ValueError) as exc:
         raise ConfigError(f"invalid rain screening values: {exc}") from exc
@@ -79,6 +83,17 @@ def quotas(cfg):
 
 def intensity_class(peak_mm_h, s):
     return "extreme" if peak_mm_h >= s.extreme_mm_h else "heavy" if peak_mm_h >= s.heavy_mm_h else "moderate"
+
+
+def _below_min_class(peak_mm_h, s):
+    return CLASS_ORDER.index(intensity_class(peak_mm_h, s)) > CLASS_ORDER.index(s.min_class)
+
+
+def _screening(s):
+    return {
+        "dry_hours": s.dry_hours, "wet_mm_h": s.wet_mm, "heavy_mm_h": s.heavy_mm_h,
+        "extreme_mm_h": s.extreme_mm_h, "max_storm_h": s.max_storm_h, "min_class": s.min_class,
+    }
 
 
 # --- storm windows -------------------------------------------------------------
@@ -149,7 +164,7 @@ def select(candidates, cfg):
     ranked, taken = [], set()
     for c in sorted(candidates, key=lambda c: (-c["total_mm"], -c["peak_mm_h"], c["start_utc"])):
         hours = _window_hours(c)
-        if c["duration_s"] > s.max_storm_h * 3600 or taken.intersection(hours):
+        if c["duration_s"] > s.max_storm_h * 3600 or _below_min_class(c["peak_mm_h"], s) or taken.intersection(hours):
             continue
         taken.update(hours)
         ranked.append({**c, "storm_id": _storm_id(c), "intensity_class": intensity_class(c["peak_mm_h"], s), "rank": len(ranked) + 1})
@@ -494,6 +509,9 @@ def _select(cfg, args):
         )
     found = scan(hourly_mm, s.dry_hours, s.wet_mm, s.max_storm_h, catalogue.study)
     ranked = select(found.windows, cfg)
+    rejected = found.rejected + [
+        {**c, "reasons": ["below_min_class"]} for c in found.windows if _below_min_class(c["peak_mm_h"], s)
+    ]
     for c in ranked:
         observations = [rows_by_hour[h] for h in _window_hours(c)]
         c["sources"] = [row["source"] for row in observations]
@@ -501,25 +519,28 @@ def _select(cfg, args):
     sensitivity = [
         {
             "wet_mm_h": wet, "dry_hours": dry,
-            "eligible": len(scan(hourly_mm, dry, wet, s.max_storm_h, catalogue.study).windows),
+            "eligible": sum(
+                not _below_min_class(c["peak_mm_h"], s)
+                for c in scan(hourly_mm, dry, wet, s.max_storm_h, catalogue.study).windows
+            ),
         }
         for wet in (s.wet_mm / 2, s.wet_mm, s.wet_mm * 2) for dry in (s.dry_hours - 1, s.dry_hours, s.dry_hours + 1)
     ]
     selected = {
         "version": 1,
-        "screening": {"dry_hours": s.dry_hours, "wet_mm_h": s.wet_mm, "heavy_mm_h": s.heavy_mm_h, "extreme_mm_h": s.extreme_mm_h, "max_storm_h": s.max_storm_h},
+        "screening": _screening(s),
         "study": {"start_utc": _stamp(catalogue.study[0]), "end_utc": _stamp(catalogue.study[1]), "buffer_hours": catalogue.buffer_hours},
         "inputs": catalogue.inputs,
         "counts": {
             "expected_hours": total, "unknown_hours": unknown, "storms": len(found.windows) + len(found.rejected),
-            "eligible": len(ranked), "rejected": dict(Counter(r for x in found.rejected for r in x["reasons"])),
+            "eligible": len(ranked), "rejected": dict(Counter(r for x in rejected for r in x["reasons"])),
             "by_class": dict(Counter(c["intensity_class"] for c in ranked)),
         },
         "sensitivity": sensitivity,
         "ranked": ranked,
     }
     rows = [[c["rank"], c["storm_id"], c["start_utc"], c["end_utc"], c["duration_s"], c["total_mm"], c["peak_mm_h"], c["intensity_class"], "true", ""] for c in ranked]
-    for x in found.rejected:
+    for x in rejected:
         rows.append(["", _storm_id(x), x["start_utc"], x["end_utc"], x["duration_s"], x["total_mm"], x["peak_mm_h"], intensity_class(x["peak_mm_h"], s), "false", ";".join(x["reasons"])])
     out = io.StringIO()
     writer = csv.writer(out, lineterminator="\n")
@@ -543,23 +564,26 @@ def _roi(cfg):
 def _resolve_key(cfg, selected_path):
     rain = _rain(cfg)
     return fingerprint([selected_path], {
-        "version": 1, "target": sum(quotas(cfg).values()), "wet_mm_h": screen(cfg).wet_mm,
+        "version": 2, "target": sum(quotas(cfg).values()), "wet_mm_h": screen(cfg).wet_mm,
         "coverage_min": rain.get("coverage_min", 0.99), "mrms_url": rain.get("mrms_url", precip.MRMS_URL),
         "stage4_url": rain.get("stage4_url", precip.STAGE4_URL),
     })
 
 
-def _load_selected(cfg):
+def _load_selected(cfg, s):
     path = _rain_dir(cfg) / "selected.json"
     try:
-        return path, json.loads(path.read_text(encoding="utf-8"))
+        selected = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise StageError(f"{path} is missing or unreadable (run sr_events select): {exc}") from exc
+    if selected.get("screening") != _screening(s):
+        raise StageError(f"{path} screening differs from the current config (rerun sr_events select)")
+    return path, selected
 
 
 def _resolve(cfg, args):
     s, target = screen(cfg), sum(quotas(cfg).values())
-    path, selected = _load_selected(cfg)
+    path, selected = _load_selected(cfg, s)
     root, key = _rain_dir(cfg) / "resolved", _resolve_key(cfg, path)
     if args.redo:
         with stage_lock(root.with_name(".resolved.redo.lock")):
@@ -577,6 +601,8 @@ def _resolve(cfg, args):
                 return cand["observations"].get(source, [None] * len(index))[index[end]] or live(source, end)
 
             out = resolve_window(cand, read, s.wet_mm)
+            if out["outcome"] == "accepted" and _below_min_class(max(out["hourly_mm"]), s):
+                out.update(outcome="rejected", reason="below_min_class_after_resolve")
             outcomes.append({"rank": cand["rank"], "storm_id": cand["storm_id"], **out})
             accepted += out["outcome"] == "accepted"
         atomic_json(stage / "resolved.json", {"key": key, "target": target, "accepted": accepted, "outcomes": outcomes})
@@ -659,7 +685,7 @@ def _publish(cfg, args):
     s, quota = screen(cfg), quotas(cfg)
     target = sum(quota.values())
     rain_dir = _rain_dir(cfg)
-    sel_path, selected = _load_selected(cfg)
+    sel_path, selected = _load_selected(cfg, s)
     root = rain_dir / "resolved"
     if not valid_stage(root, _resolve_key(cfg, sel_path)):
         raise StageError(f"{root} is missing or stale for the current selection (run sr_events resolve)")
