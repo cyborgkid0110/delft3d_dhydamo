@@ -1,0 +1,49 @@
+# Copy to $D/sr/config.yaml on the host. Relative paths resolve against that file (D = houston/houston_white_oak_bayou).
+dataset: ..                          # D = houston/houston_white_oak_bayou
+adapter_root: ../../../../HyDAMOAdapter      # HyDAMOAdapter checkout beside the repo
+delft_root: ../../../../Delft3D
+engine_bin: ../../../../Delft3D/build_fm-suite_release/install/bin  # mounted read-only
+image: containers.deltares.nl/delft3d-dev/delft3d-third-party-libs:oneapi-2024-ifx-release  # stage 1 records the image ID
+dem_dir: ../../datasets/rasters/dem1m  # 12 USGS_1M_15_x2[4-7]y33[0-2]_*.tif tiles
+roi_layer: wob_regions.gpkg:white_oak_sub1
+ranks: 20
+seed: 42
+scale: 4                             # coarse/fine target-size ratio; fine = 1
+raster_spacing_m: 4                  # fine raster spacing; coarse = raster_spacing_m * scale
+dt_s: 900                            # forcing, output and maximum internal step
+max_duration_s: 10800
+params: landuse_params.yaml          # versioned copy of houston/landuse_params.yaml
+cpu_sets: []                         # unpinned until the pilot; two jobs later use CPUs 0-19 and 20-39
+reserve_bytes: {disk: 16106127360, memory: 10737418240}  # 15 GiB / 10 GiB; the pilot sizes the disk reserve
+jobs:
+  max_parallel: 1                    # raise to 2 only after the stage 5 measurements
+  launch_timeout_s: 120
+  poll_s: 10
+  max_retries: 1
+watchdog:                            # calibrate with the pilot
+  init_grace_s: 900
+  stall_timeout_s: 1800
+  poll_s: 30
+rain:
+  start: "2020-10-01"
+  end_exclusive: "2026-11-01"
+  stage4_url: "https://mesonet.agron.iastate.edu/archive/data/{yyyy}/{mm}/{dd}/stage4/ST4.{yyyymmddhh}.01h.grib"
+  mrms_url: "https://noaa-mrms-pds.s3.amazonaws.com/CONUS/MultiSensor_QPE_01H_Pass2_00.00/"
+  atlas14_url: "https://hdsc.nws.noaa.gov/pfds/pfds_map_cont.html?bkmrk=tx"
+  atlas14_centroid: {lat: 29.83887, lon: -95.53678}
+  rate_limit_per_s: 2
+  max_concurrency: 4
+  timeout_s: 60
+  retries: 6
+  backoff_s: 2
+  coverage_min: 0.99                 # proposed
+  dry_hours: 6                       # dry separation; up to 5 dry hours stay inside a storm
+  max_storm_h: 3
+  wet_mm_h: 0.1                      # proposed screening values, not official thresholds
+  heavy_mm_h: 10
+  extreme_mm_h: 25
+  split_counts: {train: 30, val: 12, test: 8}
+  synthetic:
+    enabled: true                    # Atlas 14 blocks only on a shortfall of real storms
+    durations_h: [1, 2, 3]
+    return_periods_y: [10, 25, 50, 100, 200, 500]

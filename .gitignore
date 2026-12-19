@@ -7,3 +7,7 @@ hanoi_drainage/
 # Python bytecode
 __pycache__/
 *.pyc
+
+# Houston sub1 SR dataset (generated, never tracked)
+/houston/houston_white_oak_bayou/
+/houston/raw/precip/
