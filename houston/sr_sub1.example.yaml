@@ -31,11 +31,12 @@ rain:
   mrms_url: "https://noaa-mrms-pds.s3.amazonaws.com/CONUS/MultiSensor_QPE_01H_Pass2_00.00/"
   atlas14_url: "https://hdsc.nws.noaa.gov/pfds/pfds_map_cont.html?bkmrk=tx"
   atlas14_centroid: {lat: 29.83887, lon: -95.53678}
-  rate_limit_per_s: 2
-  max_concurrency: 4
+  rate_limit_per_s: 1
+  max_concurrency: 2
   timeout_s: 60
   retries: 6
   backoff_s: 2
+  retry_after_max_s: 300         # cap on a server Retry-After (429/503)
   coverage_min: 0.99                 # proposed
   dry_hours: 6                       # dry separation; up to 5 dry hours stay inside a storm
   max_storm_h: 3
