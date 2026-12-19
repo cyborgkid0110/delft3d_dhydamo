@@ -18,8 +18,20 @@ from tool.scripts import sr_precip as precip
 
 
 HERE = Path(__file__).resolve()
-# Pre-11b committed code: this tester worktree sits at the Task 13 commit.
-OLD_ROOT = HERE.parents[3]
+LEGACY_REV = "7ea3d7c"  # last commit before Task 11b
+
+
+def _legacy_root():
+    root = Path(os.environ.get("PYTEST_LEGACY_ROOT") or Path(__import__("tempfile").mkdtemp(prefix="sr_legacy_")))
+    repo = HERE.parents[3]
+    for rel in ("tool/__init__.py", "tool/scripts/sr_common.py", "tool/scripts/sr_precip.py"):
+        out = root / rel
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(subprocess.run(["git", "-C", str(repo), "show", f"{LEGACY_REV}:{rel}"], check=True, capture_output=True).stdout)
+    return root
+
+
+OLD_ROOT = _legacy_root()  # pre-11b code exported from git
 PY = sys.executable
 DRIVER = '''
 import json, os, sys
