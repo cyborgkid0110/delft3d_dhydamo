@@ -146,20 +146,47 @@ def configure_depth_output(mdu, *, dt_s=900):
     lf._publish(mdu, text.encode("utf-8"))
 
 
-def _parse_ini_sections(path):
-    sections = {}
+def _ini_entries(lines):
     cur = None
-    for line in lf._read_text(path).splitlines():
+    for index, line in enumerate(lines):
         s = line.strip()
-        if not s or s.startswith("#"):
+        if not s or s.startswith(("#", ";")):
             continue
         if s.startswith("[") and "]" in s:
             cur = s[1 : s.index("]")].strip().lower()
-            sections.setdefault(cur, [])
         elif "=" in s and cur is not None:
             k, v = s.split("=", 1)
-            sections[cur].append((k.strip().lower(), v.split("#", 1)[0].strip()))
+            yield index, cur, k.strip().lower(), v.split("#", 1)[0].strip()
+
+
+def _parse_ini_sections(path):
+    sections = {}
+    for _, section, key, value in _ini_entries(lf._read_text(path).splitlines()):
+        sections.setdefault(section, []).append((key, value))
     return sections
+
+
+def normalize_rank_mdus(template_dir, *, ranks):
+    """Drop repeated assignments from staged rank MDUs and report their original line numbers."""
+    template_dir = Path(template_dir)
+    removed = {}
+    for rank in range(int(ranks)):
+        mdu = template_dir / "dflowfm" / f"DFM_{rank:04d}.mdu"
+        if not mdu.is_file():
+            continue
+        lines = lf._read_text(mdu).splitlines(keepends=True)
+        seen = set()
+        duplicates = []
+        for index, section, key, value in _ini_entries(lines):
+            entry = (section, key, value)
+            if entry in seen:
+                duplicates.append({"line": index + 1, "section": section, "key": key, "value": value})
+                lines[index] = ""
+            seen.add(entry)
+        if duplicates:
+            mdu.write_bytes("".join(lines).encode("utf-8"))
+            removed[mdu.relative_to(template_dir).as_posix()] = duplicates
+    return removed
 
 
 def _parse_ini_blocks(path):
@@ -798,7 +825,7 @@ def verify_pre_partition(model_dir, *, dt_s=900, check_fields=True, check_output
     return {"ok": not errors, "errors": errors}
 
 
-def write_manifest(template_dir, *, mesh, ranks, seed, dt_s):
+def write_manifest(template_dir, *, mesh, ranks, seed, dt_s, rank_mdu_duplicates_removed=None):
     """Write manifest.json with file SHA-256 hashes and metadata before publishing a template."""
     template_dir = Path(template_dir)
     files = {}
@@ -816,6 +843,7 @@ def write_manifest(template_dir, *, mesh, ranks, seed, dt_s):
         "ranks": int(ranks),
         "seed": int(seed),
         "dt_s": int(dt_s),
+        "rank_mdu_duplicates_removed": rank_mdu_duplicates_removed or {},
         "field_sha256": {
             n: files[f"dflowfm/{n}"]["sha256"]
             for n in lf.FIELD_FILES
@@ -1040,7 +1068,8 @@ def build_template(cfg, config_path, mesh):
             raise sc.StageError(f"partitioner exited with {pres.returncode}")
 
         _copy_regular_tree(model_dir, stage)
-        write_manifest(stage, mesh=mesh, ranks=ranks, seed=seed, dt_s=dt_s)
+        removed = normalize_rank_mdus(stage, ranks=ranks)
+        write_manifest(stage, mesh=mesh, ranks=ranks, seed=seed, dt_s=dt_s, rank_mdu_duplicates_removed=removed)
         rep = verify_template(stage, ranks=ranks, dt_s=dt_s, check_manifest=True)
         if not rep["ok"]:
             raise sc.StageError(f"template verification failed: {'; '.join(rep['errors'])}")

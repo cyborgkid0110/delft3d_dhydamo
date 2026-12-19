@@ -384,9 +384,13 @@ def test_relative_symlinks_resolve_inside_docker(R, template, tmp_path):
     assert f"{Path(host).resolve()}:{container}:ro" in argv
 
 
-def test_stage_run_rejects_duplicate_active_keys(R, template):
+@pytest.mark.parametrize(("first", "duplicate"), [
+    ("tstop = 10800.0", "TStop = 7200.0"),
+    ("netfile = DFM_0001_net.nc", "crossdeffile = crsdef.ini\nCrossDefFile = other.ini"),
+])
+def test_stage_run_rejects_duplicate_active_keys(R, template, first, duplicate):
     p = template / "dflowfm" / "DFM_0001.mdu"
-    p.write_text(p.read_text().replace("tstop = 10800.0", "tstop = 10800.0\nTStop = 7200.0"))
+    p.write_text(p.read_text().replace(first, f"{first}\n{duplicate}"))
     with pytest.raises(sc.SrError, match="(?i)duplicate"):
         staged(R, template)
 

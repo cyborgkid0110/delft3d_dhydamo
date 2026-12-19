@@ -108,9 +108,8 @@ def _edit_mdu(path, assign, clear):
     for i, line in enumerate(lines):
         if (m := _SECTION.match(line)) and not line.lstrip().startswith(("#", ";")):
             sections.setdefault(m.group(1).lower(), []).append(i)
-    wanted = {(s.lower(), k.lower()) for s, k in [*assign, *clear]}
     for (sec, key), found in hits.items():
-        if (sec, key) in wanted and len(found) > 1:
+        if len(found) > 1:
             raise StageError(f"{path}: duplicate active key [{sec}] {key}")
     inserts, tail = {}, []
     for (sec, key), value in assign.items():

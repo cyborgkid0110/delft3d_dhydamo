@@ -14,6 +14,10 @@ from tool.scripts import sr_common as sc
 from tool.scripts import sr_template as st
 
 
+CROSSDEF_BASE = "crossdeffile                   = crsdef.ini       # Cross section definitions file (*.ini)"
+CROSSDEF_PARTITION = "CrossDefFile = crsdef.ini       # Cross section definitions file (*.ini)"
+
+
 def _write_mini_net(path, *, faces=4, z_vals=None, with_1d=True, with_links=True, domain_rank=None):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -536,11 +540,17 @@ def _setup_dataset_for_cli(dataset, make_config, *, faces=4):
     return cfg_path
 
 
-def test_cli_build_regenerates_mismatched_fields_and_is_idempotent(dataset, make_config, monkeypatch):
+@pytest.mark.parametrize("partition_line", [CROSSDEF_PARTITION, CROSSDEF_PARTITION.replace("crsdef.ini", "CrsDef.ini")])
+def test_cli_build_normalizes_rank_mdus_and_regenerates_mismatched_fields(
+    dataset, make_config, monkeypatch, partition_line, capsys,
+):
     cfg_path = _setup_dataset_for_cli(dataset, make_config, faces=4)
     seen_cmds = []
+    partitioned_mdus = {}
+    base_bytes = None
 
     def fake_run(cmd, **kwargs):
+        nonlocal base_bytes
         seen_cmds.append(list(cmd))
         script = Path(cmd[1]).name
         if script == "build_wob_submodel_model.py":
@@ -552,16 +562,28 @@ def test_cli_build_regenerates_mismatched_fields_and_is_idempotent(dataset, make
             model_dir = Path(cmd[2])
             fm = model_dir / "dflowfm"
             _write_dimr_xml(model_dir / "dimr_config_parallel.xml", parallel=True, ranks=20)
-            base_text = (fm / "DFM.mdu").read_text(encoding="utf-8")
+            base_bytes = (fm / "DFM.mdu").read_bytes()
+            base_text = base_bytes.decode("utf-8")
             for r in range(20):
                 _write_mini_net(fm / f"DFM_{r:04d}_net.nc", faces=3, domain_rank=r)
                 txt = base_text.replace("netFile = DFM_net.nc", f"netFile = DFM_{r:04d}_net.nc")
                 txt = txt.replace("icgSolver = 4", "icgSolver = 6")
-                (fm / f"DFM_{r:04d}.mdu").write_text(txt, encoding="utf-8")
+                txt = txt.replace("crossDefFile = crsdef.ini", CROSSDEF_BASE)
+                txt = txt.replace("[Numerics]", f"{partition_line}\n[Numerics]")
+                name = f"DFM_{r:04d}.mdu"
+                partitioned_mdus[name] = txt.replace("\n", "\r\n").encode("utf-8")
+                (fm / name).write_bytes(partitioned_mdus[name])
             return SimpleNamespace(returncode=0)
         raise AssertionError(f"unexpected command: {cmd}")
 
     monkeypatch.setattr(st.subprocess, "run", fake_run)
+
+    tpl = dataset / "sr" / "template" / "coarse"
+    if partition_line != CROSSDEF_PARTITION:
+        assert st.main(["--config", str(cfg_path), "build", "--mesh", "coarse"]) == 1
+        assert "DFM_0000.mdu: duplicate key(s) in [geometry]: ['crossdeffile']" in capsys.readouterr().err
+        assert not (tpl / sc.SUCCESS).exists()
+        return
 
     assert st.main(["--config", str(cfg_path), "build", "--mesh", "coarse"]) == 0
     assert len(seen_cmds) == 2
@@ -571,8 +593,18 @@ def test_cli_build_regenerates_mismatched_fields_and_is_idempotent(dataset, make
     assert "--rain-mm-h" in seen_cmds[0] and "50" in seen_cmds[0]
     assert "--docker-config" in seen_cmds[1] and "--icgsolver" in seen_cmds[1]
 
-    tpl = dataset / "sr" / "template" / "coarse"
-    assert (tpl / "manifest.json").is_file()
+    manifest = json.loads((tpl / "manifest.json").read_text(encoding="utf-8"))
+    assert (tpl / "dflowfm" / "DFM.mdu").read_bytes() == base_bytes
+    assert set(manifest["rank_mdu_duplicates_removed"]) == {f"dflowfm/{name}" for name in partitioned_mdus}
+    for name, raw in partitioned_mdus.items():
+        dropped = (CROSSDEF_PARTITION + "\r\n").encode("utf-8")
+        assert (tpl / "dflowfm" / name).read_bytes() == raw.replace(dropped, b"")
+        assert manifest["rank_mdu_duplicates_removed"][f"dflowfm/{name}"] == [{
+            "line": raw.splitlines().index(CROSSDEF_PARTITION.encode("utf-8")) + 1,
+            "section": "geometry",
+            "key": "crossdeffile",
+            "value": "crsdef.ini",
+        }]
     assert (tpl / sc.SUCCESS).is_file()
     assert st.main(["--config", str(cfg_path), "verify", "--mesh", "coarse"]) == 0
 
