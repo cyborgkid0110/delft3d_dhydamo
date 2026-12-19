@@ -383,3 +383,167 @@ def test_workers_reuse_one_session_each_with_user_agent(monkeypatch):
     worker.join()
     assert len(sessions) == 2
     precip._LOCAL.__dict__.clear()
+
+
+def test_catalogue_mrms_writes_partition_and_coexists_with_stage4_coverage(make_config, monkeypatch):
+    config = make_config()
+    config.parent.parent.joinpath("wob_regions.gpkg").touch()
+    monkeypatch.setattr(precip, "load_roi", lambda *a: box(0, 0, 1, 1))
+    calls = []
+
+    def fake_read(source, end_utc, cfg, polygon, weights):
+        calls.append((source, end_utc))
+        mm = 1.5 if source == "mrms" else 2.5
+        return {
+            "end_utc": end_utc.isoformat().replace("+00:00", "Z"), "coverage": 1.0, "mm": mm,
+            "status": "ok", "source_url": f"https://example.test/{source}", "sha256": "b" * 64,
+        }
+
+    monkeypatch.setattr(precip, "read_hour", fake_read)
+    mrms_args = [
+        "--config", str(config), "catalogue", "--source", "mrms",
+        "--start", "2026-03-08T00:00Z", "--end-exclusive", "2026-03-08T02:00Z", "--resume",
+    ]
+    assert precip.main(mrms_args) == 0
+    rain = config.parent / "rain"
+    mrms_csv = rain / "mrms" / "2026-03.csv"
+    assert mrms_csv.is_file()
+    with mrms_csv.open(newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    assert [r["mm"] for r in rows] == ["1.5", "1.5"]
+    assert all(r["row_sha256"] for r in rows)
+
+    stage4_args = [
+        "--config", str(config), "stage4",
+        "--start", "2026-03-08T00:00Z", "--end-exclusive", "2026-03-08T02:00Z", "--resume",
+    ]
+    assert precip.main(stage4_args) == 0
+    cov = json.loads((rain / "coverage.json").read_text(encoding="utf-8"))
+    assert cov["sources"]["mrms"]["months"]["2026-03"]["counts"] == {"ok": 2}
+    assert cov["sources"]["stage4"]["months"]["2026-03"]["counts"] == {"ok": 2}
+    assert cov["months"]["2026-03"]["counts"] == {"ok": 2}
+
+    calls.clear()
+    assert precip.main([
+        "--config", str(config), "catalogue", "--source", "stage4",
+        "--start", "2026-03-08T00:00Z", "--end-exclusive", "2026-03-08T02:00Z", "--resume",
+    ]) == 0
+    assert calls == []
+
+
+def test_per_source_politeness_config_and_example_defaults(monkeypatch):
+    import yaml
+    from pathlib import Path
+
+    example = yaml.safe_load((Path(__file__).resolve().parents[2] / "houston" / "sr_sub1.example.yaml").read_text(encoding="utf-8"))
+    sources = example["rain"]["sources"]
+    assert sources["mrms"] == {"rate_limit_per_s": 8, "max_concurrency": 8}
+    assert sources["stage4"] == {"rate_limit_per_s": 1, "max_concurrency": 2}
+
+    mrms_cfg = precip._source_rain(example["rain"], "mrms")
+    stage4_cfg = precip._source_rain(example["rain"], "stage4")
+    assert (mrms_cfg["rate_limit_per_s"], mrms_cfg["max_concurrency"]) == (8, 8)
+    assert (stage4_cfg["rate_limit_per_s"], stage4_cfg["max_concurrency"]) == (1, 2)
+
+    now, sleeps = _fake_clock(monkeypatch)
+    limiters = {"stage4": precip._RateLimiter(), "mrms": precip._RateLimiter()}
+    monkeypatch.setattr(precip, "_RATE_LIMITERS", limiters)
+    limiters["stage4"].pause_until(now[0] + 30)
+    monkeypatch.setattr(precip.requests, "get", lambda *a, **kw: response(200, b"ok"))
+    assert precip._download("https://example.test", {"rate_limit_per_s": 1000}, limiter=limiters["mrms"]) == b"ok"
+    assert now[0] < 1.0
+
+
+def test_mrms_before_archive_start_is_unavailable_not_dry(monkeypatch, grib_reader):
+    before = datetime(2020, 10, 14, 19, tzinfo=UTC)
+    at_start = datetime(2020, 10, 14, 20, tzinfo=UTC)
+    called = []
+
+    def fail_if_called(url, **kwargs):
+        called.append(url)
+        raise AssertionError("should not hit network before MRMS archive start")
+
+    monkeypatch.setattr(precip.requests, "get", fail_if_called)
+    row = precip.read_hour("mrms", before, {}, box(0, 1, 2, 2), {})
+    assert row["status"] == "unavailable"
+    assert row["mm"] is None
+    assert row["coverage"] is None
+    assert row["sha256"] is None
+    assert "2020-10-14T20:00:00Z" in row["error"]
+    assert called == []
+
+    with pytest.raises(precip.HourUnavailable, match="2020-10-14T20:00:00Z"):
+        precip.hourly_source("mrms", before, {})
+    assert called == []
+
+    start_ts = str(int(at_start.timestamp()))
+    grib_reader({**MRMS, "GRIB_REF_TIME": start_ts, "GRIB_VALID_TIME": start_ts})
+    wire = gzip.compress(GRIB)
+    monkeypatch.setattr(precip.requests, "get", lambda url, **kw: (called.append(url), response(200, wire))[1])
+    ok_row = precip.read_hour("mrms", at_start, {"rain": {"rate_limit_per_s": 1000}}, box(0, 1, 2, 2), {})
+    assert ok_row["status"] == "ok"
+    assert ok_row["mm"] == 4
+    assert len(called) == 1
+
+
+def test_merge_series_prefers_verified_mrms_then_stage4_then_unavailable():
+    hours = [f"2026-03-08T0{h}:00:00Z" for h in range(5)]
+    mrms_rows = {
+        hours[0]: {"end_utc": hours[0], "mm": "0.0", "coverage": "1.0", "status": "ok", "source_url": "u-m0", "sha256": "m0", "error": ""},
+        hours[1]: {"end_utc": hours[1], "mm": "", "coverage": "", "status": "unavailable", "source_url": "u-m1", "sha256": "", "error": "HTTP 404"},
+        hours[2]: {"end_utc": hours[2], "mm": "", "coverage": "0.5", "status": "partial", "source_url": "u-m2", "sha256": "m2", "error": "low cov"},
+        hours[3]: {"end_utc": hours[3], "mm": "", "coverage": "", "status": "invalid", "source_url": "u-m3", "sha256": "m3", "error": "bad grib"},
+    }
+    stage4_rows = {
+        hours[0]: {"end_utc": hours[0], "mm": "2.0", "coverage": "1.0", "status": "ok", "source_url": "u-s0", "sha256": "s0", "error": ""},
+        hours[1]: {"end_utc": hours[1], "mm": "5.5", "coverage": "1.0", "status": "ok", "source_url": "u-s1", "sha256": "s1", "error": ""},
+        hours[2]: {"end_utc": hours[2], "mm": "1.2", "coverage": "1.0", "status": "ok", "source_url": "u-s2", "sha256": "s2", "error": ""},
+        hours[3]: {"end_utc": hours[3], "mm": "", "coverage": "", "status": "unavailable", "source_url": "u-s3", "sha256": "", "error": "HTTP 404"},
+    }
+    merged = precip.merge_series(mrms_rows, stage4_rows, hours=hours)
+    assert [(r["end_utc"], r["source"], r["status"], r["mm"]) for r in merged] == [
+        (hours[0], "mrms", "ok", 0.0),
+        (hours[1], "stage4", "ok", 5.5),
+        (hours[2], "stage4", "ok", 1.2),
+        (hours[3], None, "unavailable", None),
+        (hours[4], None, "unavailable", None),
+    ]
+    assert "bad grib" in merged[3]["error"] and "HTTP 404" in merged[3]["error"]
+    assert merged[4]["error"]
+
+
+def test_load_merged_series_verifies_checksums_and_falls_back(make_config, monkeypatch):
+    config = make_config()
+    config.parent.parent.joinpath("wob_regions.gpkg").touch()
+    monkeypatch.setattr(precip, "load_roi", lambda *a: box(0, 0, 1, 1))
+    h1 = datetime(2026, 3, 8, 1, tzinfo=UTC)
+
+    def fake_read(source, end_utc, cfg, polygon, weights):
+        stamp = end_utc.isoformat().replace("+00:00", "Z")
+        if source == "mrms" and end_utc == h1:
+            return {"end_utc": stamp, "mm": None, "coverage": None, "status": "unavailable", "source_url": "u", "sha256": None, "error": "HTTP 404"}
+        return {
+            "end_utc": stamp, "mm": 1.0 if source == "mrms" else 3.0, "coverage": 1.0,
+            "status": "ok", "source_url": f"u/{source}", "sha256": "c" * 64,
+        }
+
+    monkeypatch.setattr(precip, "read_hour", fake_read)
+    for src in ("mrms", "stage4"):
+        assert precip.main([
+            "--config", str(config), "catalogue", "--source", src,
+            "--start", "2026-03-08T00:00Z", "--end-exclusive", "2026-03-08T03:00Z", "--buffer-hours", "0",
+        ]) == 0
+
+    mrms_csv = config.parent / "rain" / "mrms" / "2026-03.csv"
+    lines = mrms_csv.read_text(encoding="utf-8").splitlines()
+    lines[-1] = lines[-1].replace(",1.0,1.0,", ",99.0,1.0,", 1)
+    mrms_csv.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    from tool.scripts.sr_common import load_config
+
+    series = precip.load_merged_series(load_config(config), start="2026-03-08T00:00Z", end_exclusive="2026-03-08T03:00Z", buffer_hours=0)
+    assert [(r["end_utc"], r["source"], r["status"], r["mm"]) for r in series] == [
+        ("2026-03-08T01:00:00Z", "stage4", "ok", 3.0),
+        ("2026-03-08T02:00:00Z", "mrms", "ok", 1.0),
+        ("2026-03-08T03:00:00Z", "stage4", "ok", 3.0),
+    ]

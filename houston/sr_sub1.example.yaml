@@ -33,6 +33,13 @@ rain:
   atlas14_centroid: {lat: 29.83887, lon: -95.53678}
   rate_limit_per_s: 1
   max_concurrency: 2
+  sources:
+    mrms:
+      rate_limit_per_s: 8
+      max_concurrency: 8
+    stage4:
+      rate_limit_per_s: 1
+      max_concurrency: 2
   timeout_s: 60
   retries: 6
   backoff_s: 2

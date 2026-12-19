@@ -1,4 +1,4 @@
-"""Read verified hourly precipitation and publish area-weighted Stage IV partitions."""
+"""Read verified hourly precipitation and publish area-weighted monthly partitions."""
 
 import csv
 import gzip
@@ -35,6 +35,11 @@ from .sr_common import ConfigError, SrError, atomic_json, cli, fingerprint, safe
 STAGE4_URL = "https://mesonet.agron.iastate.edu/archive/data/{yyyy}/{mm}/{dd}/stage4/ST4.{yyyymmddhh}.01h.grib"
 MRMS_PRODUCT = "MultiSensor_QPE_01H_Pass2"
 MRMS_URL = f"https://noaa-mrms-pds.s3.amazonaws.com/CONUS/{MRMS_PRODUCT}_00.00/"
+MRMS_START_UTC = datetime(2020, 10, 14, 20, 0, tzinfo=UTC)
+SOURCE_DEFAULTS = {
+    "mrms": {"rate_limit_per_s": 8, "max_concurrency": 8},
+    "stage4": {"rate_limit_per_s": 1, "max_concurrency": 2},
+}
 METRIC_CRS = "EPSG:32140"
 HOUR = timedelta(hours=1)
 COLUMNS = ("end_utc", "mm", "coverage", "status", "source_url", "sha256", "error")
@@ -104,6 +109,32 @@ class _RateLimiter:
 
 
 _RATE_LIMITER = _RateLimiter()
+_RATE_LIMITERS = {"stage4": _RATE_LIMITER, "mrms": _RateLimiter()}
+
+
+def _source_rain(rain, source):
+    if source not in SOURCE_DEFAULTS:
+        raise ConfigError(f"unknown hourly precipitation source {source!r}")
+    sources = rain.get("sources") or {}
+    if not isinstance(sources, dict):
+        raise ConfigError("rain.sources must be a mapping")
+    override = sources.get(source) or {}
+    if not isinstance(override, dict):
+        raise ConfigError(f"rain.sources.{source} must be a mapping")
+    merged = dict(SOURCE_DEFAULTS[source])
+    merged.update({k: v for k, v in rain.items() if k != "sources"})
+    merged.update(override)
+    return merged
+
+
+def _limiter(source):
+    return _RATE_LIMITER if source in (None, "stage4") else _RATE_LIMITERS[source]
+
+
+def _mrms_before_start(source, hour):
+    if source == "mrms" and hour < MRMS_START_UTC:
+        return f"before MRMS archive start ({_stamp(MRMS_START_UTC)})"
+    return None
 
 
 def _get(url, timeout):
@@ -132,7 +163,8 @@ def _retry_after(response, cap):
     return min(max(seconds, 0.0), cap) if math.isfinite(seconds) else None
 
 
-def _download(url, rain):
+def _download(url, rain, limiter=None):
+    limiter = _RATE_LIMITER if limiter is None else limiter
     rate = float(rain.get("rate_limit_per_s", 1))
     retries = int(rain.get("retries", 6))
     timeout = float(rain.get("timeout_s", 60))
@@ -145,7 +177,7 @@ def _download(url, rain):
     if not math.isfinite(retry_after_max) or retry_after_max < 0:
         raise ConfigError("rain.retry_after_max_s must be nonnegative")
     for attempt in range(retries + 1):
-        _RATE_LIMITER.wait(rate)
+        limiter.wait(rate)
         pause = None
         try:
             response = _get(url, timeout)
@@ -164,7 +196,7 @@ def _download(url, rain):
         if pause is None:
             time.sleep(min(backoff * (2 ** min(attempt, 16)), 60))
         else:
-            _RATE_LIMITER.pause_until(time.monotonic() + pause)
+            limiter.pause_until(time.monotonic() + pause)
 
 
 def _stage4_duration(tags, grib, end, start):
@@ -233,8 +265,12 @@ def _open_hour(blob, source, hour):
 def hourly_source(source: str, end_utc, cfg) -> bytes:
     """Return verified archive bytes, retaining any gzip wrapper."""
     hour = _utc_hour(end_utc)
-    rain = cfg.get("rain", {})
-    blob = _download(_url(source, hour, rain), rain)
+    rain = _source_rain(cfg.get("rain", {}), source)
+    url = _url(source, hour, rain)
+    reason = _mrms_before_start(source, hour)
+    if reason:
+        raise HourUnavailable(f"{url}: {reason}")
+    blob = _download(url, rain, limiter=_limiter(source))
     with _open_hour(blob, source, hour):
         return blob
 
@@ -308,12 +344,16 @@ def _coverage_min(rain):
 def read_hour(source: str, end_utc, cfg, polygon, weights) -> dict:
     """Read one selected hour. The row includes error detail for every retryable gap."""
     hour = _utc_hour(end_utc)
-    rain = cfg.get("rain", {})
+    rain = _source_rain(cfg.get("rain", {}), source)
     threshold = _coverage_min(rain)
     url = _url(source, hour, rain)
     row = dict(end_utc=_stamp(hour), mm=None, coverage=None, status="ok", source_url=url, sha256=None)
+    reason = _mrms_before_start(source, hour)
+    if reason:
+        row.update(status="unavailable", error=reason)
+        return row
     try:
-        blob = _download(url, rain)
+        blob = _download(url, rain, limiter=_limiter(source))
         row["sha256"] = hashlib.sha256(blob).hexdigest()
         with _open_hour(blob, source, hour) as dataset:
             mm, coverage = basin_mean(dataset, polygon, weights)
@@ -364,47 +404,165 @@ def _publish_month(path, rows, key):
             os.unlink(temp)
 
 
-def _stage4(cfg, args):
-    rain = cfg.get("rain", {})
-    start = _utc_hour(args.start or rain.get("start"))
-    stop = _utc_hour(args.end_exclusive or rain.get("end_exclusive"))
-    workers = int(rain.get("max_concurrency", 2))
-    buffer_hours = int(rain.get("dry_hours", 0)) if args.buffer_hours is None else args.buffer_hours
-    if stop <= start or buffer_hours < 0 or workers < 1:
-        raise ConfigError("expected a positive date range and concurrency, and a nonnegative buffer")
+def _roi_spec(cfg):
     roi_file, sep, layer = cfg.get("roi_layer", "wob_regions.gpkg:white_oak_sub1").partition(":")
     if not sep or not layer:
         raise ConfigError("roi_layer must be a dataset-relative GPKG path followed by :layer")
-    roi_path = safe_join(cfg["dataset"], roi_file)
-    polygon = load_roi(roi_path, layer)
-    folder = safe_join(cfg["sr_root"], "rain/stage4")
-    report_path = safe_join(cfg["sr_root"], "rain/coverage.json")
-    key = fingerprint([roi_path], {
+    return safe_join(cfg["dataset"], roi_file), layer
+
+
+def _source_fingerprint(cfg, source, roi_path=None, layer=None):
+    if roi_path is None or layer is None:
+        roi_path, layer = _roi_spec(cfg)
+    rain = _source_rain(cfg.get("rain", {}), source)
+    options = {
         "version": 2, "layer": layer, "metric_crs": METRIC_CRS, "coverage_min": _coverage_min(rain),
-        "stage4_url": rain.get("stage4_url", STAGE4_URL),
-    })
-    buffer = buffer_hours * HOUR
-    first = start - buffer + HOUR
-    n_hours = (stop + buffer - first) // HOUR + 1
-    hours = (first + i * HOUR for i in range(n_hours))
-    read = partial(read_hour, "stage4", cfg=cfg, polygon=polygon, weights={})
+    }
+    if source == "stage4":
+        options["stage4_url"] = rain.get("stage4_url", STAGE4_URL)
+    else:
+        options["source"] = source
+        options["mrms_url"] = rain.get("mrms_url", MRMS_URL)
+    return fingerprint([roi_path], options)
+
+
+def _hour_range(rain, start=None, end_exclusive=None, buffer_hours=None):
+    start_dt = _utc_hour(start or rain.get("start"))
+    stop_dt = _utc_hour(end_exclusive or rain.get("end_exclusive"))
+    buf = int(rain.get("dry_hours", 0)) if buffer_hours is None else int(buffer_hours)
+    if stop_dt <= start_dt or buf < 0:
+        raise ConfigError("expected a positive date range and a nonnegative buffer")
+    buffer = buf * HOUR
+    first = start_dt - buffer + HOUR
+    n_hours = (stop_dt + buffer - first) // HOUR + 1
+    return start_dt, stop_dt, buf, [first + i * HOUR for i in range(n_hours)]
+
+
+def _read_report(report_path):
+    try:
+        data = json.loads(report_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_report(report_path, source, section):
+    report = _read_report(report_path)
+    sources = report.get("sources")
+    sources = dict(sources) if isinstance(sources, dict) else {}
+    sources[source] = section
+    report["sources"] = sources
+    if source == "stage4":
+        report.update(section)
+    atomic_json(report_path, report)
+
+
+def _row_map(rows):
+    if isinstance(rows, dict):
+        return rows
+    return {row["end_utc"]: row for row in rows}
+
+
+def _verified_row(row, source):
+    if not row or row.get("status") != "ok":
+        return None
+    raw_mm, raw_cov = row.get("mm"), row.get("coverage")
+    if raw_mm in (None, "") or raw_cov in (None, ""):
+        return None
+    try:
+        mm, cov = float(raw_mm), float(raw_cov)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(mm) and mm >= 0 and math.isfinite(cov)):
+        return None
+    return {
+        "end_utc": row["end_utc"], "mm": mm, "coverage": cov, "status": "ok",
+        "source": source, "source_url": row.get("source_url"), "sha256": row.get("sha256"), "error": "",
+    }
+
+
+def _gap_detail(row, label):
+    if not row:
+        return f"{label}: missing"
+    detail = row.get("error") or row.get("status") or "unavailable"
+    return f"{label}: {detail}"
+
+
+def merge_series(mrms_rows, stage4_rows, hours=None) -> list[dict]:
+    """Merge verified MRMS and Stage IV rows, preferring MRMS and recording source per hour."""
+    mrms = _row_map(mrms_rows)
+    stage4 = _row_map(stage4_rows)
+    stamps = sorted(set(mrms) | set(stage4)) if hours is None else [_stamp(_utc_hour(h)) for h in hours]
+    merged = []
+    for end_utc in stamps:
+        m_row, s_row = mrms.get(end_utc), stage4.get(end_utc)
+        picked = _verified_row(m_row, "mrms") or _verified_row(s_row, "stage4")
+        if picked is not None:
+            merged.append(picked)
+        else:
+            merged.append({
+                "end_utc": end_utc, "mm": None, "coverage": None, "status": "unavailable",
+                "source": None, "source_url": None, "sha256": None,
+                "error": f"{_gap_detail(m_row, 'mrms')}; {_gap_detail(s_row, 'stage4')}",
+            })
+    return merged
+
+
+def load_merged_series(cfg, start=None, end_exclusive=None, buffer_hours=None) -> list[dict]:
+    """Load checksum-verified monthly MRMS and Stage IV partitions and merge them."""
+    rain = cfg.get("rain", {})
+    _, _, _, hours = _hour_range(rain, start, end_exclusive, buffer_hours)
+    month_names = sorted({h.strftime("%Y-%m") for h in hours})
+    roi_path, layer = _roi_spec(cfg)
+    loaded = {}
+    for source in ("mrms", "stage4"):
+        folder = safe_join(cfg["sr_root"], f"rain/{source}")
+        key = _source_fingerprint(cfg, source, roi_path, layer)
+        rows = {}
+        for month in month_names:
+            rows.update(_cached_rows(folder / f"{month}.csv", key))
+        loaded[source] = rows
+    return merge_series(loaded["mrms"], loaded["stage4"], hours=hours)
+
+
+def _catalogue(cfg, args, source=None):
+    source = source or args.source
+    rain = _source_rain(cfg.get("rain", {}), source)
+    start, stop, buffer_hours, hours = _hour_range(rain, args.start, args.end_exclusive, args.buffer_hours)
+    workers = int(rain["max_concurrency"])
+    if workers < 1:
+        raise ConfigError("rain max_concurrency must be positive")
+    roi_path, layer = _roi_spec(cfg)
+    polygon = load_roi(roi_path, layer)
+    folder = safe_join(cfg["sr_root"], f"rain/{source}")
+    report_path = safe_join(cfg["sr_root"], "rain/coverage.json")
+    key = _source_fingerprint(cfg, source, roi_path, layer)
+    read = partial(read_hour, source, cfg=cfg, polygon=polygon, weights={})
     with stage_lock(folder / ".lock"), ThreadPoolExecutor(max_workers=workers) as pool:
         months = {}
         if args.resume:
-            try:
-                report = json.loads(report_path.read_text(encoding="utf-8"))
-                if report.get("fingerprint") == key:
-                    months = report["months"]
-            except (OSError, ValueError, KeyError, AttributeError):
-                pass
-        report = {
+            existing = _read_report(report_path)
+            prev = (existing.get("sources") or {}).get(source)
+            if not isinstance(prev, dict) and source == "stage4":
+                prev = existing
+            if isinstance(prev, dict) and prev.get("fingerprint") == key and isinstance(prev.get("months"), dict):
+                months = prev["months"]
+        section = {
             "fingerprint": key, "requested_start_utc": _stamp(start), "requested_end_utc": _stamp(stop),
             "buffer_hours": buffer_hours, "months": months,
         }
         for month, group in groupby(hours, key=lambda hour: hour.strftime("%Y-%m")):
             path = folder / f"{month}.csv"
             rows = _cached_rows(path, key) if args.resume else {}
-            pending = [hour for hour in group if rows.get(_stamp(hour), {}).get("status") != "ok"]
+            pending = []
+            for hour in group:
+                cached = rows.get(_stamp(hour), {})
+                if cached.get("status") == "ok":
+                    continue
+                pre = _mrms_before_start(source, hour)
+                if pre and cached.get("status") == "unavailable" and cached.get("error") == pre:
+                    continue
+                pending.append(hour)
             for row in pool.map(read, pending):
                 rows[row["end_utc"]] = row
             ordered = [rows[end] for end in sorted(rows)]
@@ -417,8 +575,12 @@ def _stage4(cfg, args):
                     for row in ordered if row["status"] != "ok"
                 },
             }
-            atomic_json(report_path, report)
-        atomic_json(report_path, report)
+            _write_report(report_path, source, section)
+        _write_report(report_path, source, section)
+
+
+def _stage4(cfg, args):
+    return _catalogue(cfg, args, source="stage4")
 
 
 def _stage4_args(parser):
@@ -431,8 +593,13 @@ def _stage4_args(parser):
     parser.add_argument("--resume", action="store_true", help="reuse verified hours and retry gaps")
 
 
+def _catalogue_args(parser):
+    parser.add_argument("--source", choices=tuple(SOURCE_DEFAULTS), default="mrms", help="hourly archive source")
+    _stage4_args(parser)
+
+
 def main(argv=None):
-    return cli(__doc__, {"stage4": (_stage4, _stage4_args)}, argv)
+    return cli(__doc__, {"catalogue": (_catalogue, _catalogue_args), "stage4": (_stage4, _stage4_args)}, argv)
 
 
 if __name__ == "__main__":
