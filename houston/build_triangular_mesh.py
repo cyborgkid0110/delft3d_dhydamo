@@ -24,7 +24,7 @@ Usage
   python build_triangular_mesh.py [--data DIR] [--bbox xmin ymin xmax ymax] [--stage roads|channels|partition|mesh]
                                   [--reuse] [--from-faces] [--pslg-snap M] [--min-seg M] [--ortho O I B S]
                                   [--no-ortho] [--min-cell-area M2] [--max-cos C] [--small-link F]
-                                  [--size-scale F] [--qa-json PATH]
+                                  [--size-scale F] [--free-roads] [--scale-geometry] [--qa-json PATH]
 Outputs (in DIR): mesh_boundaries.gpkg (roads/channels/faces layers), mesh2d_net.nc
 Requires the `triangle` package (pip install triangle).
 """
@@ -189,6 +189,24 @@ def face_size(cls, zone, size_scale=1.0):
     return (H_AOI[cls] if zone == "aoi" else H_OUT[cls][zone]) * size_scale
 
 
+def scaled_limits(snap, min_seg, min_cell_area, size_scale, scale_geometry):
+    """(pslg_snap, min_seg, min_cell_area); scale_geometry: snap x sqrt(scale), min cell area x scale, min_seg kept."""
+    s = check_size_scale(size_scale) if scale_geometry else 1.0
+    return snap * np.sqrt(s), min_seg, min_cell_area * s
+
+
+def road_areas(f, size_scale):
+    """Max triangle area of the road target size per region attribute (face index + 1); index 0 (unseeded) has none."""
+    h = [face_size("road", z if z == "aoi" else int(z), size_scale) for z in f.zone]
+    return np.r_[np.inf, AREA_FACTOR * np.square(h)]
+
+
+def check_faces_roads(f, free_roads):
+    """Exit when a faces layer still holds road faces although the road edges are to be free."""
+    if free_roads and (f.cls == "road").any():
+        raise SystemExit("--from-faces: the faces layer was built with road edges; rerun without --from-faces for --free-roads")
+
+
 def check_faces_scale(f, size_scale):
     """Exit when the h column of a faces layer was not built with this size scale."""
     want = np.array([face_size(c, z if z == "aoi" else int(z), size_scale) for c, z in zip(f.cls, f.zone)])
@@ -271,8 +289,11 @@ def resample(line, h, corner_deg=30.0, min_seg=MIN_SEG):
     return LineString(out)
 
 
-def build_partition(reg, aoi, roads, chan, min_seg=MIN_SEG, size_scale=1.0):
+def build_partition(reg, aoi, roads, chan, min_seg=MIN_SEG, size_scale=1.0, free_roads=False):
+    """Faces of the region cut by roads, banks, ROI boundary and zones; free_roads leaves the roads out of the cuts."""
     zl = zones(reg, aoi)
+    if free_roads:
+        roads = Polygon()
     roads = roads.intersection(aoi.buffer(ROAD_MAX_DIST, quad_segs=8))
     lines = [reg.boundary, roads.boundary, chan.boundary] + [zp.boundary for _, zp in zl]
     faces = polygonize(lines)
@@ -417,6 +438,29 @@ def pslg(f, snap=PSLG_SNAP):
         f"{(face < 0).sum()} outside any face, {((face >= 0) & ~ok).sum()} slivers not seeded, "
         f"sliver area {shapely.area(cells[(face >= 0) & ~ok]).sum():.0f} m2)")
     return verts, seg, regions, holes
+
+
+def refine_to_roads(tri, road_area, roads, min_angle=MIN_ANGLE, max_passes=10):
+    """Road size field without road edges in the PSLG: refine (Triangle -r) the triangles that overlap roads until
+    each is below the road area limit of its face (road_area[region attribute]), at most 4x smaller per pass so
+    the refinement stays near the roads; the blocks keep the coarse size."""
+    import triangle
+    shapely.prepare(roads)
+    for it in range(max_passes):
+        V, T = tri["vertices"], tri["triangles"]
+        attr = tri["triangle_attributes"].ravel().astype(np.int64)
+        area = np.abs(mesh_quality(V[:, 0], V[:, 1], T)[1])
+        limit = road_area[attr]
+        over = shapely.intersects(shapely.polygons(V[T]), roads) & (area > limit * (1 + 1e-9))
+        log(f"road size field pass {it}: {over.sum()} of {len(T)} triangles above the road limit")
+        if not over.any():
+            break
+        cap = np.full(len(T), -1.0)
+        cap[over] = np.maximum(limit[over], area[over] / 4)
+        tri = triangle.triangulate({"vertices": V, "triangles": T, "segments": tri["segments"],
+                                    "triangle_attributes": tri["triangle_attributes"], "triangle_max_area": cap},
+                                   f"rpq{min_angle}aAQ")
+    return tri
 
 
 def mesh_quality(x, y, tris):
@@ -766,7 +810,8 @@ def write_qa(path, opt, f, m, chk, cos, dl, area):
     land = f[f.cls != "channel"]
     ok = np.isfinite(cos)
     p5, p50, p95 = (float(v) for v in np.nanpercentile(dl, [5, 50, 95]))
-    qa = {"size_scale": opt.get("size_scale", 1.0),
+    qa = {"size_scale": opt.get("size_scale", 1.0), "free_roads": bool(opt.get("free_roads")),
+          "scale_geometry": bool(opt.get("scale_geometry")), "limits": opt.get("limits"),
           "counts": {"nodes": int(m.node_x.size), "edges": int(m.edge_x.size), "faces": int(m.face_x.size),
                      "triangles": int((nn == 3).sum()), "quads": int((nn == 4).sum()), "other": int((nn > 4).sum()),
                      "partition_faces": {c: int((f.cls == c).sum()) for c in ("road", "block", "channel")}},
@@ -796,6 +841,8 @@ def build_mesh(f, out_nc, opt=None):
     log(f"PSLG: {len(verts)} vertices, {len(seg)} segments, {len(regions)} regions, {len(holes)} holes")
     tri = triangle.triangulate({"vertices": verts, "segments": seg, "regions": regions, "holes": holes},
                                f"pq{MIN_ANGLE}aAQ")
+    if opt.get("road_field") is not None:
+        tri = refine_to_roads(tri, road_areas(f, opt.get("size_scale", 1.0)), opt["road_field"])
     T, V = tri["triangles"], tri["vertices"]
     keep = tri["triangle_attributes"].ravel() > 0        # drop pockets not seeded by any road/block face
     T = T[keep]
@@ -875,6 +922,11 @@ def main():
     ap.add_argument("--out", default=None, help="output prefix (default <data>/mesh)")
     ap.add_argument("--size-scale", type=_size_scale_arg, default=1.0,
                     help="multiply every road/block target size by this factor (channel banks keep H_BANK; default %(default)s)")
+    ap.add_argument("--free-roads", action="store_true",
+                    help="no road edges in the partition: roads keep their target size through a size field, "
+                         "channel holes and the ROI boundary stay constrained")
+    ap.add_argument("--scale-geometry", action="store_true",
+                    help="multiply --pslg-snap by sqrt(--size-scale) and --min-cell-area by --size-scale (--min-seg stays)")
     ap.add_argument("--qa-json", default=None, help="write machine-readable mesh QA (counts, coverage, link lengths) here")
     g = ap.add_argument_group("small cells / orthogonality (the written mesh is final: no further orthogonalization)")
     g.add_argument("--pslg-snap", type=float, default=PSLG_SNAP,
@@ -912,8 +964,11 @@ def main():
                 if pr.wait():
                     raise SystemExit(f"sub{i}: mesh step failed (exit {pr.returncode})")
         return
-    opt = {"snap": a.pslg_snap, "ortho": None if a.no_ortho else (*map(int, a.ortho[:3]), a.ortho[3]),
-           "qa": a.qa_json, "size_scale": a.size_scale, "min_cell_area": a.min_cell_area, "max_cos": a.max_cos, "small_link": a.small_link, "max_cell_nodes": a.max_cell_nodes}
+    snap, min_seg, min_cell_area = scaled_limits(a.pslg_snap, a.min_seg, a.min_cell_area, a.size_scale, a.scale_geometry)
+    opt = {"snap": snap, "ortho": None if a.no_ortho else (*map(int, a.ortho[:3]), a.ortho[3]),
+           "qa": a.qa_json, "size_scale": a.size_scale, "min_cell_area": min_cell_area, "max_cos": a.max_cos, "small_link": a.small_link, "max_cell_nodes": a.max_cell_nodes,
+           "free_roads": a.free_roads, "scale_geometry": a.scale_geometry,
+           "limits": {"pslg_snap": snap, "min_seg": min_seg, "min_cell_area": min_cell_area}}
     log("options:", " ".join(f"{k}={v}" for k, v in vars(a).items()))
     pre = a.out or D + ("mesh_test" if a.bbox else "mesh")
     gp = pre + "_boundaries.gpkg"
@@ -925,6 +980,9 @@ def main():
     if a.from_faces:
         f = gpd.read_file(gp, layer="faces")
         check_faces_scale(f, a.size_scale)
+        check_faces_roads(f, a.free_roads)
+        if a.free_roads:
+            opt["road_field"] = gpd.read_file(gp, layer="road_field").union_all()
         build_mesh(f, out_nc, opt)
         return
     if a.roi:
@@ -952,7 +1010,10 @@ def main():
         chan = build_channels(D, reg); save(chan, "channels")
     if a.stage == "channels":
         return
-    f = build_partition(reg, aoi, roads, chan, a.min_seg, a.size_scale)
+    if a.free_roads:
+        opt["road_field"] = roads.intersection(aoi.buffer(ROAD_MAX_DIST, quad_segs=8))
+        save(opt["road_field"], "road_field")
+    f = build_partition(reg, aoi, roads, chan, min_seg, a.size_scale, a.free_roads)
     f.to_file(gp, layer="faces", driver="GPKG")
     if a.stage == "partition":
         return

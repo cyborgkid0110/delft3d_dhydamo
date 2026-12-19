@@ -10,6 +10,8 @@ ranks: 20
 seed: 42
 scale: 4                             # coarse/fine target-size ratio; fine = 1
 raster_spacing_m: 4                  # fine raster spacing; coarse = raster_spacing_m * scale
+mesh:
+  coarse: {free_roads: true, scale_geometry: true}  # coarse only: roads no longer cut the mesh; pslg snap (x sqrt) and min cell area (x scale) follow `scale`
 dt_s: 900                            # forcing, output and maximum internal step
 max_duration_s: 10800
 params: landuse_params.yaml          # versioned copy of houston/landuse_params.yaml

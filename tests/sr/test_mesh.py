@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -575,3 +576,315 @@ def test_real_pair_is_about_four_times_coarser_and_passes_mesh_gates(synthetic_d
         assert all(v for k, v in rep["gates"].items() if k.startswith(m + ".")), rep["gates"]
     assert rep["pair"]["face_ratio"] > 8
     assert 3.0 < rep["pair"]["size_ratio"] < 5.0
+
+
+# ---- generator: free roads and scaled geometric limits (Task 6b) ------------
+
+CHAN = box(100, 0, 110, 300)
+STRIP = box(0, 100, 1200, 112)  # 12 m wide: narrower than the coarse road target (16 m), wider than the sliver limit
+
+
+def strip_partition(scale, **kw):
+    return btm.build_partition(box(0, 0, 1200, 300), box(0, 0, 200, 300), STRIP, CHAN, size_scale=scale, **kw)
+
+
+@pytest.fixture(scope="module")
+def strip_partitions():
+    return strip_partition(4.0), strip_partition(4.0, free_roads=False), strip_partition(4.0, free_roads=True)
+
+
+def test_default_partition_is_unchanged_by_the_free_roads_option(strip_partitions):
+    plain, explicit_off, _ = strip_partitions
+    assert (plain.cls == "road").any()
+    assert list(plain.cls) == list(explicit_off.cls) and np.array_equal(plain.h, explicit_off.h, equal_nan=True)
+    assert plain.geometry.union_all().symmetric_difference(explicit_off.geometry.union_all()).area == 0
+    assert all(a.equals(b) for a, b in zip(plain.geometry, explicit_off.geometry))
+
+
+def test_free_roads_do_not_cut_the_partition(strip_partitions):
+    plain, _, free = strip_partitions
+    assert "road" not in set(free.cls) and {"block", "channel"} <= set(free.cls)
+    edges = shapely.union_all(free.boundary.values)
+    for y in (100, 112):
+        assert edges.intersection(LineString([(10, y), (90, y)])).length == 0
+    assert len(free) < len(plain)
+    assert free.area.sum() == pytest.approx(plain.area.sum())
+
+
+def test_free_roads_keep_the_channel_hole_and_bank_cap(strip_partitions):
+    plain, _, free = strip_partitions
+    chan = lambda f: shapely.union_all(f[f.cls == "channel"].geometry.values)
+    assert chan(free).symmetric_difference(chan(plain)).area < 1.0
+    assert chan(free).symmetric_difference(CHAN).area < 1.0
+    seg = lambda g: np.hypot(*np.diff(np.asarray(g.exterior.coords), axis=0).T)
+    assert max(seg(g).max() for g in free[free.cls == "channel"].geometry) <= btm.H_BANK * 1.1
+
+
+def test_free_roads_land_faces_get_the_block_size_only(strip_partitions):
+    _, _, free = strip_partitions
+    land = free[free.cls != "channel"]
+    assert set(land.h) <= {4.0 * btm.H_AOI["block"]} | {4.0 * h for h in btm.H_OUT["block"]}
+    assert land.h.min() == 4.0 * btm.H_AOI["block"]
+
+
+@pytest.mark.parametrize("s,want", [(1.0, (2.0, 2.0, 2.0)), (4.0, (4.0, 2.0, 8.0)), (9.0, (6.0, 2.0, 18.0))])
+def test_scaled_limits_snap_by_sqrt_area_by_scale_and_min_seg_kept(s, want):
+    assert btm.scaled_limits(2.0, 2.0, 2.0, s, True) == pytest.approx(want)
+
+
+@pytest.mark.parametrize("s", [1.0, 4.0])
+def test_limits_are_untouched_without_scale_geometry(s):
+    assert btm.scaled_limits(2.0, 3.0, 5.0, s, False) == (2.0, 3.0, 5.0)
+
+
+@pytest.mark.parametrize("bad", [0, -1, float("nan"), float("inf")])
+def test_scaled_limits_reject_invalid_scales(bad):
+    with pytest.raises(ValueError):
+        btm.scaled_limits(2.0, 2.0, 2.0, bad, True)
+
+
+@pytest.fixture(scope="module")
+def road_field(strip_partitions):
+    import triangle
+
+    free = strip_partitions[2]
+    verts, seg, regions, holes = btm.pslg(free)
+    tri = triangle.triangulate({"vertices": verts, "segments": seg, "regions": regions, "holes": holes}, "pq28aAQ")
+    return free, tri, btm.refine_to_roads(tri, btm.road_areas(free, 4.0), STRIP)
+
+
+def tri_polys(tri):
+    return shapely.polygons(tri["vertices"][tri["triangles"]])
+
+
+def test_road_areas_follow_the_zone_road_target(strip_partitions):
+    free = strip_partitions[2]
+    a = btm.road_areas(free, 4.0)
+    assert np.isinf(a[0]) and len(a) == len(free) + 1
+    assert set(a[1:]) <= {btm.AREA_FACTOR * (4.0 * h) ** 2 for h in [btm.H_AOI["road"], *btm.H_OUT["road"]]}
+
+
+def test_size_field_gives_a_road_narrower_than_the_target_its_target_size(road_field):
+    free, before, after = road_field
+    polys = tri_polys(after)
+    hit = shapely.intersects(polys, STRIP)
+    limit = btm.AREA_FACTOR * (4.0 * btm.H_AOI["road"]) ** 2
+    zone0 = shapely.within(polys, box(0, 0, 200, 300))
+    assert (hit & zone0).sum() > 0 and (shapely.area(polys)[hit & zone0] <= limit * (1 + 1e-6)).all()
+
+
+def test_size_field_keeps_blocks_coarse_and_the_total_area(road_field):
+    free, before, after = road_field
+    polys = tri_polys(after)
+    far = shapely.distance(polys, STRIP) > 120
+    assert far.sum() > 0 and shapely.area(polys)[far].max() > 4 * btm.AREA_FACTOR * (4.0 * btm.H_AOI["road"]) ** 2
+    assert shapely.area(polys).sum() == pytest.approx(shapely.area(tri_polys(before)).sum())
+    assert len(after["triangles"]) < 6 * len(before["triangles"]) + 2000
+
+
+def test_size_field_leaves_the_channel_a_hole(road_field):
+    _, _, after = road_field
+    polys = tri_polys(after)
+    assert not shapely.intersects(shapely.centroid(polys), CHAN.buffer(-0.5)).any()
+
+
+def test_from_faces_rejects_road_faces_when_roads_are_free(strip_partitions):
+    plain, _, free = strip_partitions
+    btm.check_faces_roads(free, True)
+    btm.check_faces_roads(plain, False)
+    with pytest.raises(SystemExit, match="free-roads"):
+        btm.check_faces_roads(plain, True)
+
+
+def test_cli_rejects_a_scale_geometry_run_without_a_valid_size_scale():
+    r = subprocess.run([sys.executable, str(GENERATOR), "--size-scale", "-1", "--scale-geometry"], capture_output=True, text=True)
+    assert r.returncode == 2
+
+
+def cell_sizes(net):
+    d = sr_mesh._read_net(net)
+    idx, valid = sr_mesh._face_table(*d["faces"], d["x"].size)
+    cells = sr_mesh._cells(d["x"], d["y"], idx[valid])
+    return cells, np.sqrt(shapely.area(cells))
+
+
+ROAD_LINE = LineString([(X0, Y0 + 120), (X0 + 480, Y0 + 120)])
+
+
+@pytest.fixture(scope="module")
+def wide_road_dataset(synthetic_dataset, tmp_path_factory):
+    d = tmp_path_factory.mktemp("wide_road")
+    for name in ("wob_regions.gpkg", "Stormdrain.gpkg", "FloodManagement.gpkg"):
+        shutil.copy(synthetic_dataset / name, d / name)
+    gpd.GeoDataFrame({"highway": ["tertiary"], "oneway": ["no"], "lanes": ["4"], "name": [""]},
+                     geometry=[ROAD_LINE], crs=CRS).to_file(d / "OSM_Roads.gpkg", driver="GPKG")
+    return d
+
+
+@pytest.fixture(scope="module")
+def real_coarse(wide_road_dataset, tmp_path_factory):
+    out = {}
+    for name, extra in (("default", []), ("free", ["--free-roads", "--scale-geometry"])):
+        d = tmp_path_factory.mktemp(name)
+        r = run_generator_cli(wide_road_dataset, d, "--size-scale", "4", "--qa-json", str(d / "qa.json"), *extra)
+        assert r.returncode == 0, r.stderr[-2000:]
+        out[name] = d
+    return out
+
+
+def test_real_free_roads_mesh_passes_the_mesh_gates(real_coarse):
+    d = real_coarse["free"]
+    stats = sr_mesh.mesh_stats(d / "mesh2d_net.nc", d / "mesh_boundaries.gpkg")
+    assert all(sr_mesh.mesh_gates(stats).values()), stats
+    assert stats["coverage_ratio"] == pytest.approx(1.0, abs=2e-3)
+
+
+def test_real_free_roads_qa_records_the_options_and_the_scaled_limits(real_coarse):
+    qa = {k: json.loads((d / "qa.json").read_text(encoding="utf-8")) for k, d in real_coarse.items()}
+    assert qa["default"]["free_roads"] is False and qa["default"]["scale_geometry"] is False
+    assert qa["free"]["free_roads"] is True and qa["free"]["scale_geometry"] is True
+    assert qa["default"]["limits"] == {"pslg_snap": 2.0, "min_seg": 2.0, "min_cell_area": 2.0}
+    assert qa["free"]["limits"] == {"pslg_snap": 4.0, "min_seg": 2.0, "min_cell_area": 8.0}
+    assert qa["default"]["counts"]["partition_faces"]["road"] > 0 == qa["free"]["counts"]["partition_faces"]["road"]
+
+
+ROAD_BOX = box(X0 + 20, Y0 + 120 - 7.2, X0 + 460, Y0 + 120 + 7.2)
+
+
+def test_real_free_roads_keep_the_road_size_field_and_the_channel_hole(real_coarse):
+    med = {}
+    for k, d in real_coarse.items():
+        cells, size = cell_sizes(d / "mesh2d_net.nc")
+        c = shapely.centroid(cells)
+        on_road = shapely.intersects(c, ROAD_BOX)
+        away = (shapely.distance(c, ROAD_LINE) > 100) & (np.abs(shapely.get_x(c) - X0 - 300) > 60)
+        assert on_road.sum() > 0 and away.sum() > 0
+        med[k] = (np.median(size[on_road]), np.median(size[away]))
+    assert med["free"][1] > 2.5 * med["free"][0]
+    assert 0.6 * med["default"][0] < med["free"][0] < 1.6 * med["default"][0]
+    d = real_coarse["free"]
+    chan = gpd.read_file(d / "mesh_boundaries.gpkg", layer="channels").union_all()
+    assert not shapely.intersects(shapely.centroid(cell_sizes(d / "mesh2d_net.nc")[0]), chan.buffer(-0.1)).any()
+
+
+def test_real_default_run_ignores_the_new_options_entirely(real_coarse):
+    qa = json.loads((real_coarse["default"] / "qa.json").read_text(encoding="utf-8"))
+    assert qa["counts"]["partition_faces"]["road"] > 0
+    assert gpd.read_file(real_coarse["default"] / "mesh_boundaries.gpkg", layer="faces").cls.eq("road").any()
+    assert "road_field" not in {r[0] for r in __import__("pyogrio").list_layers(real_coarse["default"] / "mesh_boundaries.gpkg")}
+
+
+def test_real_from_faces_with_free_roads_reuses_the_road_field(wide_road_dataset, tmp_path):
+    out = tmp_path / "o"
+    flags = ["--size-scale", "4", "--free-roads", "--scale-geometry"]
+    assert run_generator_cli(wide_road_dataset, out, *flags).returncode == 0
+    assert run_generator_cli(wide_road_dataset, out, "--from-faces", *flags).returncode == 0
+    r = run_generator_cli(wide_road_dataset, out, "--from-faces", "--size-scale", "4", "--free-roads")
+    assert r.returncode == 0
+
+
+# ---- sr_mesh: mesh.coarse options from the config ---------------------------
+
+OPTS = "mesh:\n  coarse:\n    free_roads: true\n    scale_geometry: true\n"
+
+
+def parse_args(args):
+    flags = {a for a in args if a in ("--free-roads", "--scale-geometry")}
+    rest = [a for a in args if a not in flags]
+    return dict(zip(rest[::2], rest[1::2])), flags
+
+
+def flag_generator(calls):
+    def run(args):
+        opts, flags = parse_args(args)
+        calls.append((opts, flags))
+        out = Path(opts["--out-dir"])
+        scale = float(opts["--size-scale"])
+        n, h = (16, 1.0) if scale == 1 else (4, 4.0)
+        write_net(out / "mesh2d_net.nc", *quad_grid(n, n, h))
+        write_faces(out / "mesh_boundaries.gpkg", land=[land_box(16)])
+        qa = {"size_scale": scale, "counts": {"faces": n * n}, "free_roads": "--free-roads" in flags,
+              "scale_geometry": "--scale-geometry" in flags}
+        Path(opts["--qa-json"]).write_text(json.dumps(qa), encoding="utf-8")
+        return 0
+
+    return run
+
+
+def test_coarse_options_reach_the_generator_and_fine_gets_none(dataset, make_config, host, monkeypatch):
+    cfg = make_config(CONFIG + OPTS)
+    calls = []
+    monkeypatch.setattr(sr_mesh, "run_generator", flag_generator(calls))
+    for m in ("coarse", "fine"):
+        assert sr_mesh.main(["--config", str(cfg), "build", "--mesh", m]) == 0
+    (coarse, cflags), (fine, fflags) = calls
+    assert cflags == {"--free-roads", "--scale-geometry"} and coarse["--size-scale"] == "4"
+    assert fflags == set() and fine["--size-scale"] == "1"
+
+
+def test_without_mesh_options_the_generator_call_is_unchanged(host, monkeypatch):
+    calls = []
+    monkeypatch.setattr(sr_mesh, "run_generator", flag_generator(calls))
+    assert sr_mesh.main(["--config", str(host), "build", "--mesh", "coarse"]) == 0
+    assert calls[0][1] == set()
+
+
+def test_coarse_options_change_only_the_coarse_stage_key(host, make_config):
+    plain = sc.load_config(host)
+    opts = sc.load_config(make_config(CONFIG + OPTS))
+    assert sr_mesh.stage_key(plain, "coarse") != sr_mesh.stage_key(opts, "coarse")
+    assert sr_mesh.stage_key(plain, "fine") == sr_mesh.stage_key(opts, "fine")
+
+
+def test_changing_the_options_rebuilds_the_coarse_mesh(host, make_config, monkeypatch):
+    calls = []
+    monkeypatch.setattr(sr_mesh, "run_generator", flag_generator(calls))
+    assert sr_mesh.main(["--config", str(host), "build", "--mesh", "coarse"]) == 0
+    cfg = make_config(CONFIG + OPTS)
+    assert sr_mesh.main(["--config", str(cfg), "build", "--mesh", "coarse"]) == 0
+    assert [c[1] for c in calls] == [set(), {"--free-roads", "--scale-geometry"}]
+
+
+@pytest.mark.parametrize("text", [
+    "mesh:\n  fine:\n    free_roads: true\n",
+    "mesh:\n  coarse:\n    free_roads: yes_please\n",
+    "mesh:\n  coarse:\n    free_roads: 1\n",
+    "mesh:\n  coarse:\n    shrink_roads: true\n",
+    "mesh:\n  coarse: true\n",
+    "mesh: []\n",
+])
+def test_invalid_mesh_options_are_config_errors(host, make_config, monkeypatch, text):
+    cfg = make_config(CONFIG + text)
+    calls = []
+    monkeypatch.setattr(sr_mesh, "run_generator", flag_generator(calls))
+    assert sr_mesh.main(["--config", str(cfg), "build", "--mesh", "coarse"]) == 1
+    assert calls == []
+
+
+def test_build_rejects_qa_that_does_not_record_the_requested_options(host, dataset, make_config, monkeypatch):
+    cfg = make_config(CONFIG + OPTS)
+
+    def run(args):
+        flag_generator([])(args)
+        opts, _ = parse_args(args)
+        qa = json.loads(Path(opts["--qa-json"]).read_text(encoding="utf-8"))
+        qa["free_roads"] = False
+        Path(opts["--qa-json"]).write_text(json.dumps(qa), encoding="utf-8")
+        return 0
+
+    monkeypatch.setattr(sr_mesh, "run_generator", run)
+    assert sr_mesh.main(["--config", str(cfg), "build", "--mesh", "coarse"]) == 1
+    assert not (dataset / "sr" / "mesh" / "coarse").exists()
+
+
+def test_a_qa_without_option_keys_counts_as_no_options(host, monkeypatch):
+    def run(args):
+        flag_generator([])(args)
+        opts, _ = parse_args(args)
+        qa = json.loads(Path(opts["--qa-json"]).read_text(encoding="utf-8"))
+        qa.pop("free_roads"); qa.pop("scale_geometry")
+        Path(opts["--qa-json"]).write_text(json.dumps(qa), encoding="utf-8")
+        return 0
+
+    monkeypatch.setattr(sr_mesh, "run_generator", run)
+    assert sr_mesh.main(["--config", str(host), "build", "--mesh", "coarse"]) == 0

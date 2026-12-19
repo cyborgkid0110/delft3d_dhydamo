@@ -25,6 +25,7 @@ NC_FILL_INT = -2147483647
 MAX_HOLE_FRAC = 1e-3
 MAX_HOLE_PIECE_M2 = 1000.0
 MAX_PAIR_DIFF_FRAC = 2e-3
+COARSE_OPTIONS = {"free_roads": "--free-roads", "scale_geometry": "--scale-geometry"}
 PACKAGES = ("numpy", "shapely", "geopandas", "meshkernel", "triangle")
 
 
@@ -190,6 +191,20 @@ def _scale(cfg, mesh):
     return scale
 
 
+def mesh_options(cfg, mesh):
+    """Generator options of a mesh from config ``mesh.coarse``; the fine mesh never gets any."""
+    section = cfg.get("mesh", {})
+    if not isinstance(section, dict) or not set(section) <= {"coarse"}:
+        raise sc.ConfigError("config 'mesh' may only hold 'coarse'")
+    coarse = section.get("coarse", {})
+    if not isinstance(coarse, dict) or not set(coarse) <= set(COARSE_OPTIONS):
+        raise sc.ConfigError(f"config 'mesh.coarse' must be a mapping of {', '.join(COARSE_OPTIONS)}")
+    bad = [k for k, v in coarse.items() if not isinstance(v, bool)]
+    if bad:
+        raise sc.ConfigError(f"config 'mesh.coarse.{bad[0]}' must be true or false")
+    return {k: bool(coarse.get(k, False)) and mesh == "coarse" for k in COARSE_OPTIONS}
+
+
 def _roi(cfg):
     layer = str(cfg.get("roi_layer", ""))
     if ":" not in layer:
@@ -206,7 +221,8 @@ def stage_key(cfg, mesh):
     missing = [p for p in data if not p.is_file()]
     if missing:
         raise sc.ConfigError(f"missing mesh inputs: {', '.join(p.name for p in missing)}")
-    return sc.fingerprint([GENERATOR, roi_path, *data], {"mesh": mesh, "size_scale": _scale(cfg, mesh), "roi_layer": layer})
+    params = {"mesh": mesh, "size_scale": _scale(cfg, mesh), "roi_layer": layer, "options": mesh_options(cfg, mesh)}
+    return sc.fingerprint([GENERATOR, roi_path, *data], params)
 
 
 def run_generator(args):
@@ -227,15 +243,18 @@ def _root(cfg, mesh):
 def cmd_build(cfg, args):
     mesh, scale, key = args.mesh, _scale(cfg, args.mesh), stage_key(cfg, args.mesh)
     layer, _ = _roi(cfg)
+    options = mesh_options(cfg, mesh)
 
     def build(stage):
         rc = run_generator(["--data", str(cfg["dataset"]), "--roi", layer, "--out-dir", str(stage),
-                            "--size-scale", format(scale, "g"), "--qa-json", str(stage / "qa.json")])
+                            "--size-scale", format(scale, "g"), "--qa-json", str(stage / "qa.json"),
+                            *[flag for key_, flag in COARSE_OPTIONS.items() if options[key_]]])
         if rc:
             raise sc.StageError(f"mesh generator exited with {rc}")
         qa = _qa(stage / "qa.json")
         return {"outputs_present": all((stage / n).is_file() for n in ("mesh2d_net.nc", "mesh_boundaries.gpkg", "qa.json")),
                 "qa_scale": qa.get("size_scale") == scale,
+                "qa_options": all(qa.get(k, False) is v for k, v in options.items()),
                 "faces_written": qa.get("counts", {}).get("faces", 0) > 0}
 
     built = sc.run_stage(_root(cfg, mesh), key, build, packages=PACKAGES)
@@ -275,7 +294,8 @@ def cmd_verify(cfg, args):
     stats = {m: mesh_stats(net(m), gpkg(m), mask=mask, union=unions[m]) for m in MESHES}
     for m in MESHES:
         qa = _qa(roots[m] / "qa.json")
-        gates[f"{m}.qa"] = bool(qa.get("size_scale") == _scale(cfg, m) and qa.get("counts", {}).get("faces") == stats[m]["faces"])
+        gates[f"{m}.qa"] = bool(qa.get("size_scale") == _scale(cfg, m) and qa.get("counts", {}).get("faces") == stats[m]["faces"]
+                                and all(qa.get(k, False) is v for k, v in mesh_options(cfg, m).items()))
     symdiff = float(unions["fine"].symmetric_difference(unions["coarse"]).area) / mask.area
     pair = compare_pair(stats["fine"], stats["coarse"], symdiff)
     gates.update(pair.pop("gates"))
